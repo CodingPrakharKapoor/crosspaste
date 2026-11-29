@@ -1,6 +1,6 @@
 {
   "name": "crosspaste-relay",
-  "version": "0.3.3",
+  "version": "0.4.1",
   "description": "CrossPaste relay - bridges Chrome extension to phone via WebSocket + FCM push. Runs locally or on Render.",
   "main": "server.js",
   "scripts": {

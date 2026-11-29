@@ -17,6 +17,9 @@ const sendTextBtn = document.getElementById('sendText');
 const qrBtn = document.getElementById('qrBtn');
 const qrWrap = document.getElementById('qrWrap');
 const qrImg = document.getElementById('qrImg');
+const pairBtn = document.getElementById('pairBtn');
+const unpairBtn = document.getElementById('unpairBtn');
+const pairStatusDiv = document.getElementById('pairStatus');
 
 function refresh() {
     chrome.runtime.sendMessage({ type: 'get-status' }, (resp) => {
@@ -27,6 +30,7 @@ function refresh() {
         }
         updateStatus(resp);
         updateToggleButton(resp.shouldConnect);
+        updatePairStatus(resp);
     });
 }
 
@@ -44,6 +48,19 @@ function updateStatus(resp) {
         statusDiv.className = 'status err';
         const secs = Math.max(1, Math.round(resp.backoffMs / 1000));
         statusDiv.textContent = '✗ Not connected — retrying in ' + secs + 's';
+    }
+}
+
+function updatePairStatus(resp) {
+    if (resp.paired) {
+        pairStatusDiv.className = 'status ok';
+        pairStatusDiv.textContent = '✓ Paired (code ' + resp.pairCode + '). Clips are end-to-end encrypted.';
+    } else if (resp.pairingInProgress) {
+        pairStatusDiv.className = 'status warn';
+        pairStatusDiv.textContent = 'Pairing in progress — code ' + resp.pairCode + '. Open the pair window to show the QR.';
+    } else {
+        pairStatusDiv.className = 'status';
+        pairStatusDiv.textContent = 'Not paired. Click "Pair device" to set up encrypted sync with your phone.';
     }
 }
 
@@ -98,6 +115,17 @@ qrBtn.addEventListener('click', () => {
     // internet, which the extension already needs to reach the relay.
     qrImg.src = 'https://api.qrserver.com/v1/create-qr-code/?size=240x240&margin=8&data=' + encodeURIComponent(url);
     qrWrap.style.display = qrWrap.style.display === 'block' ? 'none' : 'block';
+});
+
+// Open the full-page pairing UI (shows the QR + 6-char code). A dedicated
+// tab/window is used because the popup is too small for a readable QR and
+// closes when it loses focus.
+pairBtn.addEventListener('click', () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL('pair.html') });
+});
+
+unpairBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'unpair' }, () => refresh());
 });
 
 // Ctrl+Enter (or Cmd+Enter on Mac) sends the textarea contents.

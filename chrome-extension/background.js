@@ -1,37 +1,40 @@
-// CrossPaste background service worker (MV3) - Phase 2B.2
+// CrossPaste background service worker (MV3) - Phase 2B.3
 //
-// What changed:
-//   1. chrome.alarms every 30 sec keeps the service worker alive. MV3
-//      evicts idle workers after 30 sec, and a held-open WebSocket does
-//      NOT count as activity - so without this alarm, Chrome kills the
-//      worker, the socket dies, the popup wakes the worker on next use,
-//      a new socket opens, dies again -> the "reconnect storm" you saw.
+// Pairing + end-to-end encryption on top of the Phase 2B.2 reconnect logic.
 //
-//   2. shouldConnect + isConnecting flags. shouldConnect lets the user
-//      fully stop the connection from the popup. isConnecting prevents
-//      concurrent connectRelay calls (which previously created two
-//      sockets, each failing, each scheduling two more).
+// Pairing model (extension generates, phone scans/types):
+//   1. User opens pair.html. SW generates:
+//        - 6-char code (alphabet without 0/O/1/I/L)
+//        - 32-byte symmetric AES key (for the QR path)
+//        - P-256 ECDH keypair (for the type-code path)
+//   2. SW joins relay room `code` via pair-register, then waits.
+//   3. Phone either:
+//      a) Scans the QR (carries code + symmetric key) -> SW sees
+//         pair-peer-joined {via:'qr'} and adopts the symmetric key.
+//      b) Types the code -> phone sends its ECDH pub key; SW derives the
+//         shared secret and replies with its own pub key (pair-handshake).
+//   4. Both sides now share an AES-256 key. Clips go out as
+//      {type:'clip-encrypted', code, nonce, ciphertext} and the relay
+//      forwards the opaque blob within the room. The relay cannot decrypt.
 //
-//   3. Exponential backoff: 2s -> 4s -> 8s -> 16s -> 30s (capped), reset on
-//      successful open. The relay's per-IP rate limiter is the backstop.
+// Crypto: Web Crypto API only (no vendored crypto lib). P-256 ECDH for key
+// agreement, AES-256-GCM for symmetric encryption (12-byte nonce, 16-byte
+// tag appended - identical wire format to Android's javax.crypto AES/GCM).
 //
-//   4. Toolbar badge shows connection state at a glance (no popup open
-//      needed):
-//        green  check  connected
-//        amber  arrow  should be connected but isn't (reconnecting)
-//        red    X      stopped (user clicked Stop)
-//      setBadgeText persists across service-worker evictions, so the icon
-//      keeps reflecting state even while the worker is asleep.
-//
-//   5. New popup messages:
-//        send-text        - send arbitrary text typed in the popup
-//        stop-connection  - fully disconnect (user asked for this)
-//        start-connection - reconnect after a stop-connection
+// Persistence: chrome.storage.local holds {paired, pairCode, activeKeyB64}
+// so a service-worker eviction + reload re-joins the room and resumes
+// encrypted sync without re-pairing. Pairing-in-progress state (including
+// the ECDH private key) is also persisted so an eviction mid-handshake can
+// resume rather than silently dropping the pairing.
 
 const DEFAULT_RELAY = 'ws://localhost:8080';
 const ALARM_NAME = 'crosspaste-keepalive';
 const INITIAL_BACKOFF_MS = 2000;
 const MAX_BACKOFF_MS = 30000;
+const CLIP_MAX_CHARS = 2800;   // keep base64(ciphertext) under FCM's 4KB limit
+
+// Pairing code alphabet: no 0/O/1/I/L to avoid read-back confusion.
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 let ws = null;
 let relayUrl = DEFAULT_RELAY;
@@ -40,22 +43,173 @@ let isConnecting = false;
 let backoffMs = INITIAL_BACKOFF_MS;
 let reconnectTimer = null;
 
-// Load saved relay URL + shouldConnect preference, then set up the
-// keepalive alarm and (if appropriate) open the WebSocket.
-chrome.storage.local.get(['relayUrl', 'shouldConnect'], (result) => {
-    if (result.relayUrl) relayUrl = result.relayUrl;
-    if (typeof result.shouldConnect === 'boolean') shouldConnect = result.shouldConnect;
-    // 0.5 minutes = 30 sec. This is the minimum periodInMinutes in MV3.
-    // Each alarm fires onAlarm, which pokes the worker back to life.
-    chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
-    if (shouldConnect) connectRelay();
-    updateBadge();
-});
+// Pairing / crypto state (in memory; reloaded from storage on SW wake).
+let pairCode = null;            // current 6-char code
+let paired = false;             // true once a peer joined and activeKey is set
+let activeKey = null;           // CryptoKey (AES-GCM-256) used to encrypt clips
+let ecdhKeyPair = null;         // {privateKey, publicKey} for the type-code handshake
+let symmetricKey = null;        // CryptoKey embedded in the QR (QR path)
+let pairingQrString = null;     // cached QR payload for the pair page
+
+// ---- base64 helpers --------------------------------------------------------
+function bytesToBase64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+}
+function base64ToBytes(b64) {
+    const s = atob(b64);
+    const bytes = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    return bytes;
+}
+
+// ---- crypto primitives (Web Crypto API) ------------------------------------
+function generatePairCode() {
+    const bytes = crypto.getRandomValues(new Uint8Array(6));
+    let code = '';
+    for (let i = 0; i < 6; i++) code += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+    return code;
+}
+
+function generateSymmetricKey() {
+    return crypto.subtle.generateKey(
+        { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']
+    );
+}
+
+function generateECDHKeypair() {
+    return crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']
+    );
+}
+
+async function exportKeyRawB64(key) {
+    const raw = await crypto.subtle.exportKey('raw', key);
+    return bytesToBase64(new Uint8Array(raw));
+}
+
+function importSymmetricKeyFromB64(b64) {
+    return crypto.subtle.importKey(
+        'raw', base64ToBytes(b64), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    );
+}
+
+async function exportECDHPublicB64(keypair) {
+    const spki = await crypto.subtle.exportKey('spki', keypair.publicKey);
+    return bytesToBase64(new Uint8Array(spki));
+}
+
+async function exportECDHPrivateB64(keypair) {
+    // PKCS8 - matches Android PKCS8EncodedKeySpec on import.
+    const pkcs8 = await crypto.subtle.exportKey('pkcs8', keypair.privateKey);
+    return bytesToBase64(new Uint8Array(pkcs8));
+}
+
+function importECDHPrivateFromB64(b64) {
+    return crypto.subtle.importKey(
+        'pkcs8', base64ToBytes(b64), { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']
+    );
+}
+
+function importECDHPublicFromB64(b64) {
+    return crypto.subtle.importKey(
+        'spki', base64ToBytes(b64), { name: 'ECDH', namedCurve: 'P-256' }, false, []
+    );
+}
+
+// Derive the AES-256 key from our private key + their public key (ECDH P-256).
+// The raw 32-byte ECDH output is used directly as the AES key (acceptable for
+// a personal tool; a stricter design would HKDF it first).
+async function deriveSharedKey(theirPubB64) {
+    const theirPub = await importECDHPublicFromB64(theirPubB64);
+    const bits = await crypto.subtle.deriveBits(
+        { name: 'ECDH', public: theirPub }, ecdhKeyPair.privateKey, 256
+    );
+    return crypto.subtle.importKey(
+        'raw', bits, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+    );
+}
+
+// Encrypt plaintext with activeKey. Returns {nonce, ciphertext} as base64.
+// AES-GCM appends a 16-byte tag to the ciphertext - same layout Android's
+// javax.crypto AES/GCM produces, so the phone decrypts verbatim.
+async function encryptClip(plaintext) {
+    const pt = new TextEncoder().encode(plaintext);
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, activeKey, pt);
+    return { nonce: bytesToBase64(nonce), ciphertext: bytesToBase64(new Uint8Array(ct)) };
+}
+
+// Decrypt an incoming {nonce, ciphertext} from the phone. Returns the UTF-8
+// plaintext, or null on a bad GCM tag / wrong key (the message is then
+// dropped). TextDecoder preserves \n and leading whitespace, so code with
+// indentation arrives byte-for-byte as the phone encrypted it.
+async function decryptClip(nonceB64, ciphertextB64) {
+    try {
+        const pt = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: base64ToBytes(nonceB64) },
+            activeKey,
+            base64ToBytes(ciphertextB64)
+        );
+        return new TextDecoder().decode(pt);
+    } catch (e) {
+        console.error('CrossPaste: decrypt failed (bad tag or key)', e);
+        return null;
+    }
+}
+
+// ---- storage load (runs on every SW wake) ----------------------------------
+chrome.storage.local.get(
+    ['relayUrl', 'shouldConnect', 'paired', 'pairCode', 'activeKeyB64',
+     'pairingInProgress', 'pairingCode', 'pairingSymKeyB64',
+     'pairingEcdhPrivB64', 'pairingEcdhPubB64'],
+    async (result) => {
+        if (result.relayUrl) relayUrl = result.relayUrl;
+        if (typeof result.shouldConnect === 'boolean') shouldConnect = result.shouldConnect;
+        chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+
+        // Resume an already-paired session: reload the AES key + code so
+        // reconnects re-join the room and clips stay encrypted.
+        if (result.paired && result.pairCode && result.activeKeyB64) {
+            try {
+                activeKey = await importSymmetricKeyFromB64(result.activeKeyB64);
+                pairCode = result.pairCode;
+                paired = true;
+                console.log('CrossPaste: resumed paired session', pairCode);
+            } catch (e) {
+                console.error('CrossPaste: failed to reload active key', e);
+            }
+        }
+
+        // Resume a pairing interrupted by SW eviction: reload the symmetric
+        // key (QR path) + ECDH keypair (type-code path) so the handshake can
+        // still complete if the phone joins later.
+        if (result.pairingInProgress && result.pairingCode) {
+            try {
+                pairCode = result.pairingCode;
+                if (result.pairingSymKeyB64) {
+                    symmetricKey = await importSymmetricKeyFromB64(result.pairingSymKeyB64);
+                    pairingQrString = `crosspaste://pair?code=${pairCode}&key=${result.pairingSymKeyB64}`;
+                }
+                if (result.pairingEcdhPrivB64 && result.pairingEcdhPubB64) {
+                    const privateKey = await importECDHPrivateFromB64(result.pairingEcdhPrivB64);
+                    const publicKey = await importECDHPublicFromB64(result.pairingEcdhPubB64);
+                    ecdhKeyPair = { privateKey, publicKey };
+                }
+                console.log('CrossPaste: resumed in-progress pairing', pairCode);
+            } catch (e) {
+                console.error('CrossPaste: failed to resume pairing', e);
+            }
+        }
+
+        if (shouldConnect) connectRelay();
+        updateBadge();
+    }
+);
 
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name !== ALARM_NAME) return;
-    // Worker just woke up. If we should be connected but aren't (and
-    // aren't already trying), kick off a connect. Otherwise no-op.
     if (shouldConnect && !wsConnected() && !isConnecting) {
         console.log('CrossPaste: keepalive check - reconnecting');
         connectRelay();
@@ -67,70 +221,53 @@ function wsConnected() {
     return !!(ws && ws.readyState === WebSocket.OPEN);
 }
 
-// Toolbar badge. No permission needed beyond the MV3 "action" declared in
-// manifest.json. Wrapped in try/catch because the action API is only
-// present in extension contexts (not content scripts), just in case.
+// ---- badge -----------------------------------------------------------------
 function updateBadge() {
     let text, color;
     if (!shouldConnect) {
         text = '\u2715'; color = '#ef4444';        // red X - stopped
-    } else if (wsConnected()) {
-        text = '\u2713'; color = '#22c55e';        // green check - connected
+    } else if (paired && wsConnected()) {
+        text = '\u2713'; color = '#22c55e';        // green check - paired + connected
     } else {
-        text = '\u21bb'; color = '#f59e0b';        // amber arrow - reconnecting
+        text = '\u21bb'; color = '#f59e0b';        // amber arrow - connecting / not paired yet
     }
     try {
         chrome.action.setBadgeText({ text });
         chrome.action.setBadgeBackgroundColor({ color });
-    } catch (e) {
-        // action API unavailable - silently skip.
-    }
+    } catch (e) {}
 }
 
 function connectRelay() {
-    if (!shouldConnect) {
-        console.log('CrossPaste: skip connect - shouldConnect=false');
-        updateBadge();
-        return;
-    }
-    if (isConnecting) {
-        console.log('CrossPaste: skip connect - already connecting');
-        return;
-    }
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-    }
-    // Tear down any stale socket. Null its handlers first so its
-    // onclose doesn't fire scheduleReconnect against the new state.
+    if (!shouldConnect) { updateBadge(); return; }
+    if (isConnecting) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (ws) {
         try { ws.onclose = null; ws.onerror = null; ws.onopen = null; ws.onmessage = null; ws.close(); } catch (e) {}
         ws = null;
     }
     isConnecting = true;
-    updateBadge();   // amber while connecting
+    updateBadge();
     try {
         ws = new WebSocket(relayUrl);
         ws.onopen = () => {
             isConnecting = false;
             backoffMs = INITIAL_BACKOFF_MS;
             console.log('CrossPaste: connected to', relayUrl);
-            updateBadge();   // green
+            updateBadge();
+            // On every (re)connect, re-join our room so the relay routes our
+            // encrypted clips correctly. If pairing is in progress, that room
+            // is the pairing code; if paired, it's the stored code.
+            if (pairCode) sendPairRegister();
         };
+        ws.onmessage = (ev) => handleRelayMessage(ev.data);
         ws.onclose = () => {
             isConnecting = false;
-            updateBadge();   // amber (or red, if shouldConnect flipped)
-            if (!shouldConnect) {
-                console.log('CrossPaste: closed (intentional)');
-                return;
-            }
+            updateBadge();
+            if (!shouldConnect) return;
             console.log(`CrossPaste: disconnected, retrying in ${backoffMs / 1000}s`);
             scheduleReconnect();
         };
-        ws.onerror = (err) => {
-            // onclose will fire next and schedule the reconnect.
-            console.error('CrossPaste: WS error', err);
-        };
+        ws.onerror = (err) => console.error('CrossPaste: WS error', err);
     } catch (e) {
         isConnecting = false;
         console.error('CrossPaste: failed to connect', e);
@@ -149,6 +286,247 @@ function scheduleReconnect() {
     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
 }
 
+function sendRaw(obj) {
+    if (!wsConnected()) return false;
+    try { ws.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+}
+
+// Join (or re-join) the room for pairCode. No pubKey here - this is a plain
+// room join (either we're waiting for a peer, or resuming a paired session).
+function sendPairRegister() {
+    sendRaw({ type: 'pair-register', code: pairCode });
+}
+
+// ---- relay message dispatch ------------------------------------------------
+async function handleRelayMessage(data) {
+    let msg;
+    try { msg = JSON.parse(data); } catch (e) { return; }
+
+    switch (msg.type) {
+        case 'pair-joined':
+            // Ack from relay: we're in the room.
+            console.log('CrossPaste: joined room', msg.code, 'peers:', msg.peerCount);
+            break;
+
+        case 'pair-peer-joined': {
+            // A phone joined our room. Two cases:
+            //   via:'qr'   -> phone scanned the QR and already has the symmetric
+            //                 key. Adopt symmetricKey as activeKey.
+            //   via:'code' -> phone typed the code and sent its ECDH pub key.
+            //                 Derive the shared secret, adopt it, and reply with
+            //                 our pub key so the phone can derive too.
+            if (msg.code !== pairCode) return;
+            try {
+                if (msg.via === 'code' && msg.pubKey) {
+                    activeKey = await deriveSharedKey(msg.pubKey);
+                    const ourPub = await exportECDHPublicB64(ecdhKeyPair);
+                    sendRaw({ type: 'pair-handshake', code: pairCode, pubKey: ourPub });
+                    console.log('CrossPaste: ECDH done (type-code path), sent handshake');
+                } else {
+                    activeKey = symmetricKey;
+                    console.log('CrossPaste: adopted symmetric key (QR path)');
+                }
+                paired = true;
+                const keyB64 = await exportKeyRawB64(activeKey);
+                chrome.storage.local.set({
+                    paired: true,
+                    pairCode,
+                    activeKeyB64: keyB64,
+                    pairingInProgress: false
+                });
+                updateBadge();
+                notifyPairPage({ status: 'paired', code: pairCode });
+            } catch (e) {
+                console.error('CrossPaste: pair-peer-joined handling failed', e);
+                notifyPairPage({ status: 'error', message: String(e) });
+            }
+            break;
+        }
+
+        case 'pair-handshake':
+            // We only SEND pair-handshake (extension -> phone). Ignore incoming.
+            break;
+
+        case 'pair-left':
+            console.log('CrossPaste: peer left', msg.code);
+            break;
+
+        case 'register-ack':
+            break;
+
+        case 'clip-encrypted': {
+            // Incoming clip from the phone (or a catch-up replay from the
+            // relay on reconnect). Decrypt and write to the OS clipboard.
+            if (msg.code !== pairCode) return;
+            if (!paired || !activeKey) {
+                console.log('CrossPaste: incoming clip but not paired/keyless - dropped');
+                return;
+            }
+            try {
+                const plain = await decryptClip(msg.nonce, msg.ciphertext);
+                if (plain == null) return;   // bad tag - dropped
+                const ok = await writeToSystemClipboard(plain);
+                console.log('CrossPaste: received + wrote clip', plain.length, 'chars (ok=' + ok + ')');
+                updateBadge();
+            } catch (e) {
+                console.error('CrossPaste: receive/decrypt failed', e);
+            }
+            return;
+        }
+
+        default:
+            break;
+    }
+}
+
+// ---- pairing lifecycle (driven by pair.html via messages) ------------------
+async function startPairing() {
+    pairCode = generatePairCode();
+    symmetricKey = await generateSymmetricKey();
+    ecdhKeyPair = await generateECDHKeypair();
+    paired = false;
+    activeKey = null;
+
+    const symKeyB64 = await exportKeyRawB64(symmetricKey);
+    const ecdhPrivB64 = await exportECDHPrivateB64(ecdhKeyPair);
+    const ecdhPubB64 = await exportECDHPublicB64(ecdhKeyPair);
+    pairingQrString = `crosspaste://pair?code=${pairCode}&key=${symKeyB64}`;
+
+    // Persist pairing-in-progress state so an SW eviction can resume it.
+    await chrome.storage.local.set({
+        pairingInProgress: true,
+        pairingCode: pairCode,
+        pairingSymKeyB64: symKeyB64,
+        pairingEcdhPrivB64: ecdhPrivB64,
+        pairingEcdhPubB64: ecdhPubB64,
+        paired: false,
+        pairCode: null,
+        activeKeyB64: null
+    });
+
+    // Make sure we're connected, then join the room.
+    shouldConnect = true;
+    chrome.storage.local.set({ shouldConnect: true });
+    if (!wsConnected()) connectRelay();
+    else sendPairRegister();
+
+    console.log('CrossPaste: pairing started', pairCode);
+    updateBadge();
+    return { code: pairCode, qrString: pairingQrString };
+}
+
+async function cancelPairing() {
+    pairCode = null;
+    symmetricKey = null;
+    ecdhKeyPair = null;
+    paired = false;
+    activeKey = null;
+    pairingQrString = null;
+    await chrome.storage.local.set({
+        pairingInProgress: false,
+        pairingCode: null,
+        pairingSymKeyB64: null,
+        pairingEcdhPrivB64: null,
+        pairingEcdhPubB64: null
+    });
+    updateBadge();
+    console.log('CrossPaste: pairing cancelled');
+}
+
+async function unpair() {
+    if (pairCode) sendRaw({ type: 'pair-leave', code: pairCode });
+    pairCode = null;
+    paired = false;
+    activeKey = null;
+    symmetricKey = null;
+    ecdhKeyPair = null;
+    pairingQrString = null;
+    await chrome.storage.local.set({
+        paired: false,
+        pairCode: null,
+        activeKeyB64: null,
+        pairingInProgress: false,
+        pairingCode: null,
+        pairingSymKeyB64: null,
+        pairingEcdhPrivB64: null,
+        pairingEcdhPubB64: null
+    });
+    updateBadge();
+    console.log('CrossPaste: unpaired');
+}
+
+// Best-effort push to the pair page (if open). The pair page also polls
+// get-pair-state, which is the reliable path across SW evictions.
+function notifyPairPage(payload) {
+    chrome.runtime.sendMessage({ type: 'pair-page-update', ...payload }).catch(() => {});
+}
+
+// ---- sending clips ---------------------------------------------------------
+async function sendToPhone(text) {
+    if (paired && activeKey) {
+        // Truncate so the base64 ciphertext stays under FCM's 4KB data limit.
+        const clipped = text.length > CLIP_MAX_CHARS ? text.substring(0, CLIP_MAX_CHARS) : text;
+        try {
+            const { nonce, ciphertext } = await encryptClip(clipped);
+            const ok = sendRaw({
+                type: 'clip-encrypted',
+                code: pairCode,
+                nonce,
+                ciphertext
+            });
+            console.log('CrossPaste: sent encrypted', clipped.length, 'chars');
+            return ok;
+        } catch (e) {
+            console.error('CrossPaste: encrypt failed, falling back to plaintext', e);
+        }
+    }
+    // Legacy plaintext path (unpaired). Backward compatible with old phones.
+    const ok = sendRaw({ type: 'clipboard', text });
+    console.log('CrossPaste: sent plaintext', text.length, 'chars');
+    return ok;
+}
+
+// ---- receiving clips: write to the OS clipboard ----------------------------
+// MV3 service workers have no document, so navigator.clipboard.writeText is
+// not available there. We use an offscreen document (chrome.offscreen) which
+// DOES have a document and can write the clipboard. navigator.clipboard
+// .writeText preserves \n and leading whitespace, so code indentation from
+// the phone arrives intact. The offscreen doc is created lazily and reused.
+let offscreenReady = false;
+async function ensureOffscreen() {
+    if (offscreenReady) return;
+    // hasDocument() is the supported way to check; older Chrome lacks it, so
+    // fall through to createDocument (which rejects harmlessly if it exists).
+    try {
+        if (chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) {
+            offscreenReady = true;
+            return;
+        }
+    } catch (e) { /* hasDocument not available - try create below */ }
+    try {
+        await chrome.offscreen.createDocument({
+            url: 'offscreen.html',
+            reasons: [chrome.offscreen.Reason.CLIPBOARD],
+            justification: 'Write decrypted clipboard text received from the paired phone.'
+        });
+        offscreenReady = true;
+    } catch (e) {
+        // E.g. "Only a single offscreen document may be created" - treat as ready.
+        offscreenReady = true;
+    }
+}
+
+async function writeToSystemClipboard(text) {
+    try {
+        await ensureOffscreen();
+        const resp = await chrome.runtime.sendMessage({ type: 'write-clipboard', text });
+        return !!(resp && resp.ok);
+    } catch (e) {
+        console.error('CrossPaste: clipboard write failed', e);
+        return false;
+    }
+}
+
 // Right-click -> "Send selection to phone"
 chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({
@@ -158,33 +536,29 @@ chrome.runtime.onInstalled.addListener(() => {
     });
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId === 'send-selection' && info.selectionText) {
-        sendToPhone(info.selectionText);
+chrome.contextMenus.onClicked.addListener(async (info) => {
+    if (info.menuItemId !== 'send-selection') return;
+    // Prefer the live DOM selection over info.selectionText: Chrome's
+    // contextMenus selectionText can flatten newlines in selections from
+    // syntax-highlighted or table-based HTML, so multi-line code arrives as
+    // one line. window.getSelection().toString() preserves \n reliably.
+    // activeTab (granted on the context-menu click) authorizes the inject.
+    let text = info.selectionText || '';
+    if (info.tabId != null) {
+        try {
+            const [res] = await chrome.scripting.executeScript({
+                target: { tabId: info.tabId },
+                func: () => window.getSelection().toString()
+            });
+            if (res && typeof res.result === 'string' && res.result.length > 0) {
+                text = res.result;
+            }
+        } catch (e) { /* restricted page (chrome://, web store) - use selectionText */ }
     }
+    if (text) sendToPhone(text);
 });
 
-function sendToPhone(text) {
-    if (!wsConnected()) {
-        if (shouldConnect) connectRelay();
-        // Give the connect a half-second head start; if it doesn't land,
-        // the user will see "not connected" in the popup status.
-        setTimeout(() => {
-            if (wsConnected()) doSend(text);
-            else console.log('CrossPaste: send skipped - not connected');
-        }, 500);
-        return;
-    }
-    doSend(text);
-}
-
-function doSend(text) {
-    const msg = JSON.stringify({ type: 'clipboard', text: text });
-    ws.send(msg);
-    console.log('CrossPaste: sent', text.length, 'chars');
-}
-
-// Popup -> background messages
+// ---- popup / pair-page messages --------------------------------------------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'get-status') {
         sendResponse({
@@ -192,7 +566,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             isConnecting,
             shouldConnect,
             relayUrl,
-            backoffMs
+            backoffMs,
+            paired,
+            pairCode,
+            pairingInProgress: !paired && !!pairCode
         });
         return true;
     }
@@ -204,9 +581,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return true;
     }
     if (msg.type === 'send-text' && typeof msg.text === 'string') {
-        sendToPhone(msg.text);
-        sendResponse({ ok: wsConnected() });
-        return true;
+        (async () => {
+            if (!wsConnected() && shouldConnect) {
+                connectRelay();
+                await new Promise(r => setTimeout(r, 500));
+            }
+            const ok = await sendToPhone(msg.text);
+            sendResponse({ ok });
+        })();
+        return true;   // async
     }
     if (msg.type === 'stop-connection') {
         shouldConnect = false;
@@ -217,7 +600,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             ws = null;
         }
         isConnecting = false;
-        updateBadge();   // red X
+        updateBadge();
         sendResponse({ ok: true });
         return true;
     }
@@ -227,6 +610,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         backoffMs = INITIAL_BACKOFF_MS;
         connectRelay();
         sendResponse({ ok: true });
+        return true;
+    }
+    if (msg.type === 'start-pairing') {
+        (async () => {
+            try {
+                const result = await startPairing();
+                sendResponse({ ok: true, ...result });
+            } catch (e) {
+                sendResponse({ ok: false, error: String(e) });
+            }
+        })();
+        return true;
+    }
+    if (msg.type === 'get-pair-state') {
+        sendResponse({
+            pairingInProgress: !paired && !!pairCode,
+            paired,
+            pairCode,
+            qrString: pairingQrString,
+            connected: wsConnected()
+        });
+        return true;
+    }
+    if (msg.type === 'cancel-pairing') {
+        (async () => { await cancelPairing(); sendResponse({ ok: true }); })();
+        return true;
+    }
+    if (msg.type === 'unpair') {
+        (async () => { await unpair(); sendResponse({ ok: true }); })();
         return true;
     }
 });

@@ -27,6 +27,8 @@ class MainActivity : AppCompatActivity() {
         val startBtn = findViewById<Button>(R.id.startBtn)
         val stopBtn = findViewById<Button>(R.id.stopBtn)
         val tokenText = findViewById<TextView>(R.id.tokenText)
+        val pairBtn = findViewById<Button>(R.id.pairBtn)
+        val pairStatusText = findViewById<TextView>(R.id.pairStatusText)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -58,6 +60,12 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val url = normalizeRelayUrl(raw)
+            // Persist so PairingActivity can start the service without the
+            // user re-entering the URL.
+            getSharedPreferences("crosspaste", MODE_PRIVATE)
+                .edit()
+                .putString("relay_url", url)
+                .apply()
             val intent = Intent(this, ClipboardForegroundService::class.java).apply {
                 action = ClipboardForegroundService.ACTION_START
                 putExtra(ClipboardForegroundService.EXTRA_URL, url)
@@ -74,6 +82,31 @@ class MainActivity : AppCompatActivity() {
                 action = ClipboardForegroundService.ACTION_STOP
             }
             startService(intent)
+        }
+
+        pairBtn.setOnClickListener {
+            startActivity(Intent(this, PairingActivity::class.java))
+        }
+
+        // Pre-fill the relay URL field from the persisted value (so re-opening
+        // the app doesn't blank it) and refresh the pair status banner.
+        val savedUrl = getSharedPreferences("crosspaste", MODE_PRIVATE)
+            .getString("relay_url", null)
+        if (savedUrl != null) urlInput.setText(savedUrl)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPairStatus()
+    }
+
+    private fun refreshPairStatus() {
+        val pairStatusText = findViewById<TextView>(R.id.pairStatusText)
+        if (SecureStore.isPaired(this)) {
+            val code = SecureStore.pairCode(this)
+            pairStatusText.text = "Paired (code $code). Clips are end-to-end encrypted."
+        } else {
+            pairStatusText.text = "Not paired. Tap \"Pair device\" to set up encrypted sync."
         }
     }
 

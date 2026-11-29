@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CrossPaste offscreen</title>
+</head>
+<body>
+<!--
+  Offscreen document used by the MV3 service worker to write to the OS
+  clipboard. Service workers have no document, so navigator.clipboard is
+  unavailable there; this hidden page owns a document and performs the write
+  on the worker's behalf. Created lazily by background.js via chrome.offscreen
+  and reused for the lifetime of the extension.
+
+  navigator.clipboard.writeText preserves newlines and leading whitespace, so
+  code with indentation received from the phone arrives intact on the laptop.
+-->
+<script src="offscreen.js"></script>
+</body>
+</html>

@@ -65,6 +65,15 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
 
 <hr>
 
+<label>Device pairing (end-to-end encrypted)</label>
+<div class="row">
+  <button id="pairBtn" class="success">Pair device</button>
+  <button id="unpairBtn" class="secondary">Unpair</button>
+</div>
+<div class="status" id="pairStatus">Checking pairing state…</div>
+
+<hr>
+
 <label>Send any text to phone</label>
 <textarea id="freeText" placeholder="Type or paste anything here, then click Send text. It will appear on your phone's clipboard. (Ctrl+Enter also sends.)"></textarea>
 <div class="row">
@@ -80,6 +89,7 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
 <div class="hint">
   Right-click any selected text on a webpage → "Send selection to phone".<br>
   Or type/paste text above and click "Send text".<br>
+  <b>Bidirectional:</b> anything you copy on your phone appears on this laptop's clipboard automatically (and vice-versa).<br>
   The "Stop connection" button fully disconnects the extension from the relay — useful when you don't want it talking to the relay.
 </div>
 

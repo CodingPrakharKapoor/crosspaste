@@ -23,46 +23,37 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.IOException
+import java.security.KeyPair
 import java.util.concurrent.TimeUnit
 
 /**
- * Foreground service that holds the WebSocket to the relay open while the
- * app is backgrounded.
+ * Foreground service: holds the WebSocket to the relay open while the app is
+ * backgrounded, handles the pairing handshake, and decrypts incoming clips.
  *
- * Phase 2B.2 stability fixes (replacing the old "spawn a Thread on every
- * disconnect" approach that caused the reconnect storm we saw in logs):
+ * Phase 2B.3 (pairing + E2E encryption):
+ *   - On connect, if paired (SecureStore has a code+key), re-join the room
+ *     with pair-register {code, fcmToken} so the relay routes our encrypted
+ *     clips. Otherwise fall back to the legacy register {fcmToken}.
+ *   - ACTION_PAIR_QR / ACTION_PAIR_CODE are sent here from PairingActivity.
+ *     The service owns the WebSocket, so it performs the pair-register and
+ *     (for the type-code path) the ECDH handshake over the same socket.
+ *   - Incoming clip-encrypted {nonce, ciphertext} is decrypted with the
+ *     stored active key and written to the clipboard. A bad GCM tag means
+ *     the message is dropped (never partially delivered).
+ *   - Pairing progress is exposed via static volatile fields that
+ *     PairingActivity polls (a foreground service + activity can't share
+ *     memory directly; polling over a ~1s pairing is cheap and reliable).
  *
- *   1. Single reconnect job on a Handler. removeCallbacks is called before
- *      every postDelayed, so there is never more than one pending reconnect.
- *      The old code spawned a fresh Thread on every onClosed AND onFailure,
- *      which doubled on each disconnect and exploded into 30+ reconnects/min.
- *
- *   2. isConnecting flag + socket staleness guard. isConnecting blocks
- *      concurrent connectWebSocket calls. The staleness guard is the critical
- *      part: every WebSocketListener callback first checks `ws !== webSocket`
- *      and returns if so. connectWebSocket nulls webSocket BEFORE cancelling
- *      the old socket, so when cancel() fires the old socket's onClosed/
- *      onFailure asynchronously on OkHttp's dispatcher thread, those
- *      callbacks see a stale socket and no-op. Without this guard the async
- *      callback set isConnecting=false mid-connect, which let overlapping
- *      connects stack up - the active-connection count climbed to 12 because
- *      each new socket leaked the previous one instead of replacing it.
- *
- *   3. Exponential backoff: 2s -> 4s -> 8s -> 16s -> 30s (capped). Backoff is
- *      NOT reset on onOpen - it resets only after a connection survives
- *      STABLE_RESET_MS (10s). The relay closes rate-limited sockets with code
- *      1008 AFTER the handshake completes, so onOpen fires for doomed
- *      connections; resetting there pinned backoff at 2s forever (the flat
- *      "2s, 2s, 2s..." storm in the logs). Deferring the reset to 10s means a
- *      rate-limited socket (closes in ms) never resets backoff, so reconnects
- *      escalate 2->4->8->16->30 and the tight loop breaks. The relay's per-IP
- *      rate limiter (5 conns/10s, then 30s cooldown) is the backstop.
- *
- *   4. Periodic HTTP HEAD to /health every 5 minutes. Render's free tier
- *      sleeps services after 15 min of "HTTP inactivity"; the WebSocket's
- *      built-in ping frames don't always count, so this explicit HTTP
- *      request is the reliable keep-alive. (cron-job.org is the external
- *      backup for when the phone itself is off.)
+ * Phase 2B.2 reconnect fixes (preserved):
+ *   1. Single reconnect job on a Handler (removeCallbacks before postDelayed).
+ *   2. isConnecting flag + socket staleness guard (every callback checks
+ *      ws !== webSocket and returns if stale) - prevents the cancel() race
+ *      that let sockets pile up.
+ *   3. Exponential backoff 2s->4s->8s->16s->30s, reset only after a
+ *      connection survives STABLE_RESET_MS (not on onOpen - the relay closes
+ *      rate-limited sockets after the handshake, so onOpen fired for doomed
+ *      connections and pinned backoff at 2s).
+ *   4. HTTP HEAD to /health every 5 min to keep Render's free tier awake.
  */
 class ClipboardForegroundService : Service() {
 
@@ -73,6 +64,7 @@ class ClipboardForegroundService : Service() {
     @Volatile private var shouldReconnect = false
     @Volatile private var isConnecting = false
     @Volatile private var backoffMs = INITIAL_BACKOFF_MS
+    @Volatile private var wsOpen = false
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -84,30 +76,41 @@ class ClipboardForegroundService : Service() {
     }
 
     private val keepAliveHandler = Handler(Looper.getMainLooper())
-    // Explicit type annotation is required: the lambda references
-    // keepAliveRunnable inside its own initializer, which makes Kotlin's
-    // type inference recursive ("Type checking has run into a recursive
-    // problem"). Pinning the type to Runnable breaks the cycle.
     private val keepAliveRunnable: Runnable = Runnable {
         pingHealthEndpoint()
-        // Re-post ourselves - keepalive runs for the lifetime of the service.
         keepAliveHandler.postDelayed(keepAliveRunnable, KEEPALIVE_INTERVAL_MS)
     }
 
-    // Backoff is NOT reset in onOpen. The relay closes rate-limited sockets
-    // with code 1008 AFTER the WebSocket handshake completes, so onOpen fires
-    // for connections the relay is about to kick. Resetting there pins backoff
-    // at 2s forever - the bug that produced the flat "2s, 2s, 2s..." pattern
-    // in the logs. Instead we reset backoff only after a connection has
-    // stayed open STABLE_RESET_MS, proving it is a genuinely accepted
-    // connection and not a rate-limited one. A rate-limited socket closes
-    // within milliseconds, so the reset never fires and backoff escalates.
     private val resetBackoffRunnable = Runnable {
         if (backoffMs != INITIAL_BACKOFF_MS) {
             backoffMs = INITIAL_BACKOFF_MS
             Log.i(TAG, "Connection stable ${STABLE_RESET_MS / 1000}s - backoff reset to ${INITIAL_BACKOFF_MS}ms")
         }
     }
+
+    // Forward clipboard changes to the relay (phone -> laptop). Registered for
+    // the lifetime of the service; onClipboardChanged no-ops unless paired +
+    // connected, so it is safe to leave registered in legacy/unpaired mode.
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        onClipboardChanged()
+    }
+
+    // ---- Pairing state (in memory during pairing; persisted on success) ----
+    @Volatile private var pairingCode: String? = null     // code being paired right now
+    @Volatile private var pairingMode: String? = null     // "qr" | "code"
+    private var pairingEcdhKeypair: KeyPair? = null       // type-code path
+    private var pairingSymKey: ByteArray? = null          // QR path: raw 32-byte key
+    @Volatile private var activeKey: ByteArray? = null    // loaded from SecureStore when paired
+
+    // ---- Outgoing clipboard sync (phone -> laptop) -------------------------
+    // Listens for clipboard changes and forwards them encrypted to the relay.
+    // suppressOutgoing is set while WE write to the clipboard from an incoming
+    // clip, so our own receive doesn't echo straight back out (loop). The
+    // flag is volatile: we write it on OkHttp's worker thread (onMessage) and
+    // read it on the main thread (where the clip listener fires).
+    private var clipboardManager: ClipboardManager? = null
+    @Volatile private var suppressOutgoing = false
+    @Volatile private var lastSentText: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -124,8 +127,10 @@ class ClipboardForegroundService : Service() {
                 handler.removeCallbacks(reconnectRunnable)
                 handler.removeCallbacks(resetBackoffRunnable)
                 keepAliveHandler.removeCallbacks(keepAliveRunnable)
+                unregisterClipboardListener()
                 try { webSocket?.close(1000, "user stopped") } catch (e: Exception) {}
                 webSocket = null
+                wsOpen = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -138,6 +143,12 @@ class ClipboardForegroundService : Service() {
                 }
                 shouldReconnect = true
                 backoffMs = INITIAL_BACKOFF_MS
+                // Pre-load the active key so incoming encrypted clips can be
+                // decrypted as soon as the socket opens.
+                activeKey = SecureStore.activeKey(this)
+                // Register the outgoing-clipboard listener (phone -> laptop).
+                // Idempotent: re-registering on a restart just re-binds.
+                registerClipboardListener()
                 val notification = buildNotification("Connecting to $relayUrl...")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(
@@ -149,18 +160,166 @@ class ClipboardForegroundService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
                 connectWebSocket()
-                // Start the keepalive loop (cancel any pending first).
                 keepAliveHandler.removeCallbacks(keepAliveRunnable)
                 keepAliveHandler.postDelayed(keepAliveRunnable, KEEPALIVE_INTERVAL_MS)
                 return START_STICKY
+            }
+            ACTION_PAIR_QR -> {
+                val qr = intent.getStringExtra(EXTRA_QR_STRING) ?: return START_NOT_STICKY
+                handlePairQr(qr)
+                return START_NOT_STICKY
+            }
+            ACTION_PAIR_CODE -> {
+                val code = intent.getStringExtra(EXTRA_CODE) ?: return START_NOT_STICKY
+                handlePairCode(code)
+                return START_NOT_STICKY
+            }
+            ACTION_UNPAIR -> {
+                handleUnpair()
+                return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
     }
 
+    // ---- Pairing handlers --------------------------------------------------
+    private fun handlePairQr(qrString: String) {
+        val code = CryptoHelper.parseQueryParam(qrString, "code")
+        val keyB64 = CryptoHelper.parseQueryParam(qrString, "key")
+        if (!CryptoHelper.isValidCode(code) || keyB64 == null) {
+            pairingState = "error"
+            pairingError = "Invalid QR (missing code or key)"
+            Log.e(TAG, "pair QR parse failed: $qrString")
+            return
+        }
+        pairingCode = code
+        pairingMode = "qr"
+        pairingSymKey = try { CryptoHelper.b64Decode(keyB64) } catch (e: Exception) {
+            pairingState = "error"; pairingError = "Bad key in QR"; return
+        }
+        pairingEcdhKeypair = null
+        beginPairing(code)
+    }
+
+    private fun handlePairCode(code: String) {
+        val clean = code.trim().replace(" ", "").uppercase()
+        if (!CryptoHelper.isValidCode(clean)) {
+            pairingState = "error"
+            pairingError = "Code must be 6 chars from ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            return
+        }
+        val keyPair = CryptoHelper.generateECDHKeyPair()
+        pairingCode = clean
+        pairingMode = "code"
+        pairingEcdhKeypair = keyPair
+        pairingSymKey = null
+        beginPairing(clean)
+    }
+
+    private fun beginPairing(code: String) {
+        pairingState = "waiting"
+        pairingCodeDisplay = code
+        pairingError = ""
+        pairingFingerprint = ""
+        Log.i(TAG, "Pairing started: $code (mode=$pairingMode)")
+        if (wsOpen && webSocket != null) {
+            sendPairingRegister(webSocket!!, code)
+        } else {
+            // Not connected (or service not started) - connect now; onOpen
+            // will send the pair-register once the socket lands.
+            connectWebSocket()
+        }
+    }
+
+    private fun handleUnpair() {
+        val code = SecureStore.pairCode(this)
+        if (code != null && wsOpen && webSocket != null) {
+            sendJson(webSocket!!, mapOf("type" to "pair-leave", "code" to code))
+        }
+        SecureStore.clear(this)
+        activeKey = null
+        pairingCode = null
+        pairingMode = null
+        pairingEcdhKeypair = null
+        pairingSymKey = null
+        pairingState = "idle"
+        pairingCodeDisplay = ""
+        pairingFingerprint = ""
+        Log.i(TAG, "Unpaired")
+        updateNotification(if (wsOpen) "Connected - unpaired" else "Disconnected")
+    }
+
+    private fun sendPairingRegister(ws: WebSocket, code: String) {
+        val token = fcmToken()
+        when (pairingMode) {
+            "code" -> {
+                val kp = pairingEcdhKeypair ?: return
+                val pubB64 = CryptoHelper.exportPublicB64(kp)
+                sendJson(ws, mapOf(
+                    "type" to "pair-register",
+                    "code" to code,
+                    "via" to "code",
+                    "pubKey" to pubB64,
+                    "fcmToken" to token
+                ))
+                Log.i(TAG, "Sent pair-register (code path) with pub key")
+            }
+            "qr" -> {
+                sendJson(ws, mapOf(
+                    "type" to "pair-register",
+                    "code" to code,
+                    "via" to "qr",
+                    "fcmToken" to token
+                ))
+                Log.i(TAG, "Sent pair-register (QR path)")
+            }
+        }
+    }
+
+    /** Called when the QR-path pair-joined ack arrives - we already have the key. */
+    private fun completePairingQr() {
+        val code = pairingCode ?: return
+        val key = pairingSymKey ?: return
+        SecureStore.save(this, code, CryptoHelper.b64Encode(key))
+        activeKey = key
+        pairingFingerprint = CryptoHelper.fingerprint(key)
+        pairingState = "paired"
+        Log.i(TAG, "Paired via QR: $code (fp=$pairingFingerprint)")
+        updateNotification("Paired - encrypted")
+    }
+
+    /** Called when pair-handshake arrives (extension's pub key) - derive the secret. */
+    private fun completePairingCode(theirPubB64: String) {
+        val code = pairingCode ?: return
+        val kp = pairingEcdhKeypair ?: return
+        try {
+            val shared = CryptoHelper.deriveSharedKey(kp.private, theirPubB64)
+            SecureStore.save(this, code, CryptoHelper.b64Encode(shared))
+            activeKey = shared
+            pairingFingerprint = CryptoHelper.fingerprint(shared)
+            pairingState = "paired"
+            Log.i(TAG, "Paired via ECDH: $code (fp=$pairingFingerprint)")
+            updateNotification("Paired - encrypted")
+        } catch (e: Exception) {
+            pairingState = "error"
+            pairingError = "Key exchange failed: ${e.message}"
+            Log.e(TAG, "ECDH pairing failed", e)
+        }
+    }
+
+    // ---- WebSocket ---------------------------------------------------------
     private fun connectWebSocket() {
         if (isConnecting) {
             Log.w(TAG, "connectWebSocket skipped - already connecting")
+            return
+        }
+        if (relayUrl.isEmpty()) {
+            // Pairing requested before ACTION_START (no relay URL yet). We
+            // can't connect; surface the error.
+            if (pairingCode != null) {
+                pairingState = "error"
+                pairingError = "Enter the relay URL and Start first"
+            }
             return
         }
         isConnecting = true
@@ -171,57 +330,22 @@ class ClipboardForegroundService : Service() {
                 .build()
         }
 
-        // Tear down any stale socket. ORDER MATTERS: null webSocket FIRST,
-        // then cancel. cancel() triggers the old socket's onClosed/onFailure
-        // asynchronously on OkHttp's dispatcher thread. Without the staleness
-        // guard, those callbacks would set isConnecting=false and clobber
-        // THIS connect in flight - the race that let sockets pile up
-        // (active connections climbed to 12 because each overlapping connect
-        // leaked the previous socket instead of replacing it). By nulling
-        // webSocket before cancel, the `ws !== webSocket` guard at the top
-        // of every callback makes the old socket's late callbacks no-ops.
         val oldSocket = webSocket
         webSocket = null
         try { oldSocket?.cancel() } catch (e: Exception) {}
-        // A pending backoff-reset belonging to the previous socket must not
-        // fire into this new attempt - it would wrongly reset backoff for a
-        // connection that has not proven itself stable yet.
         handler.removeCallbacks(resetBackoffRunnable)
 
-        val req = Request.Builder()
-            .url(relayUrl)
-            .build()
+        val req = Request.Builder().url(relayUrl).build()
         val newSocket = client!!.newWebSocket(req, object : WebSocketListener() {
-            // Every callback first checks it is still the active socket.
-            // If connectWebSocket has since replaced webSocket (reconnect,
-            // stop, or destroy), this callback is from a stale socket and
-            // must be ignored - no state mutation, no reconnect scheduling.
             override fun onOpen(ws: WebSocket, response: Response) {
                 if (ws !== webSocket) return
                 isConnecting = false
-                Log.i(TAG, "WebSocket open: $relayUrl")
-                updateNotification("Connected - ready to paste")
-                // Deliberately do NOT reset backoff here. See resetBackoffRunnable:
-                // the relay closes rate-limited sockets (1008) after the handshake,
-                // so onOpen fires for doomed connections. Reset only after the
-                // connection survives STABLE_RESET_MS.
+                wsOpen = true
                 handler.removeCallbacks(resetBackoffRunnable)
                 handler.postDelayed(resetBackoffRunnable, STABLE_RESET_MS)
-                // Re-register the FCM token on every connect. The relay
-                // dedups by token, so this is cheap and covers the case
-                // where the relay restarted and lost its in-memory set.
-                val token = getSharedPreferences("crosspaste", MODE_PRIVATE)
-                    .getString("fcm_token", null)
-                if (token != null) {
-                    val reg = JSONObject()
-                        .put("type", "register")
-                        .put("fcmToken", token)
-                        .toString()
-                    ws.send(reg)
-                    Log.i(TAG, "Sent FCM token to relay")
-                } else {
-                    Log.w(TAG, "No FCM token yet - relay will only deliver via WebSocket")
-                }
+                Log.i(TAG, "WebSocket open: $relayUrl")
+                updateNotification("Connected" + if (SecureStore.isPaired(this@ClipboardForegroundService)) " - encrypted" else "")
+                onSocketOpen(ws)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
@@ -232,6 +356,7 @@ class ClipboardForegroundService : Service() {
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 if (ws !== webSocket) return
                 isConnecting = false
+                wsOpen = false
                 handler.removeCallbacks(resetBackoffRunnable)
                 Log.i(TAG, "WebSocket closed: $code $reason")
                 updateNotification("Disconnected - reconnecting...")
@@ -241,6 +366,7 @@ class ClipboardForegroundService : Service() {
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 if (ws !== webSocket) return
                 isConnecting = false
+                wsOpen = false
                 handler.removeCallbacks(resetBackoffRunnable)
                 Log.e(TAG, "WebSocket failure", t)
                 updateNotification("Reconnecting...")
@@ -250,12 +376,85 @@ class ClipboardForegroundService : Service() {
         webSocket = newSocket
     }
 
+    /**
+     * Called once per successful (re)connect. Re-joins our room (if paired) or
+     * resumes an in-progress pairing, so the relay routes our clips correctly.
+     */
+    private fun onSocketOpen(ws: WebSocket) {
+        val pc = pairingCode
+        if (pc != null) {
+            // A pairing is in progress - (re)send its pair-register.
+            sendPairingRegister(ws, pc)
+            return
+        }
+        if (SecureStore.isPaired(this)) {
+            val code = SecureStore.pairCode(this)
+            val keyB64 = SecureStore.activeKeyB64(this)
+            if (code != null && keyB64 != null) {
+                activeKey = CryptoHelper.b64Decode(keyB64)
+                sendJson(ws, mapOf(
+                    "type" to "pair-register",
+                    "code" to code,
+                    "fcmToken" to fcmToken()
+                ))
+                Log.i(TAG, "Re-joined room $code")
+            }
+        } else {
+            // Legacy unpaired mode - register the FCM token globally.
+            val t = fcmToken()
+            if (t != null) sendJson(ws, mapOf("type" to "register", "fcmToken" to t))
+        }
+    }
+
     private fun handleIncomingMessage(raw: String) {
         try {
             val json = JSONObject(raw)
-            if (json.optString("type") == "clipboard") {
-                val text = json.getString("text")
-                writeToClipboard(text)
+            when (json.optString("type")) {
+                "pair-joined" -> {
+                    // Ack: we're in the room. For the QR path the phone already
+                    // has the key, so pairing is complete now. For the code path
+                    // we still wait for pair-handshake.
+                    if (pairingCode != null && pairingMode == "qr" && pairingSymKey != null) {
+                        completePairingQr()
+                    }
+                }
+                "pair-handshake" -> {
+                    val code = json.optString("code")
+                    val pubKey = json.optString("pubKey")
+                    if (pubKey.isNotEmpty() && pairingCode == code && pairingMode == "code") {
+                        completePairingCode(pubKey)
+                    }
+                }
+                "pair-left" -> {
+                    Log.i(TAG, "Peer left room ${json.optString("code")}")
+                }
+                "register-ack" -> {
+                    // Legacy ack - ignored.
+                }
+                "clip-encrypted" -> {
+                    val nonce = json.optString("nonce")
+                    val ct = json.optString("ciphertext")
+                    val key = activeKey ?: SecureStore.activeKey(this)
+                    if (key == null) {
+                        Log.w(TAG, "Encrypted clip received but no active key - dropping")
+                        return
+                    }
+                    val plain = CryptoHelper.decrypt(key, nonce, ct)
+                    if (plain != null) {
+                        writeToClipboard(plain)
+                    } else {
+                        Log.w(TAG, "Encrypted clip failed to decrypt (bad tag?) - dropped")
+                    }
+                }
+                "clipboard" -> {
+                    // Legacy plaintext. Only honour it if we're NOT paired, so a
+                    // paired phone never writes unencrypted text to the clipboard.
+                    if (!SecureStore.isPaired(this)) {
+                        writeToClipboard(json.optString("text"))
+                    } else {
+                        Log.w(TAG, "Dropped legacy plaintext clip (we are paired)")
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to parse: $raw", e)
@@ -263,25 +462,80 @@ class ClipboardForegroundService : Service() {
     }
 
     private fun writeToClipboard(text: String) {
-        // Use the typed getSystemService overload (same pattern as
-        // NotificationManager below). The Context.CLIPBOARD_MANAGER string
-        // constant fails to resolve under the current Kotlin/AGP combo;
-        // the typed form also drops the cast.
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        clipboard.setPrimaryClip(ClipData.newPlainText("CrossPaste", text))
-        val preview = if (text.length > 40) text.take(40) + "..." else text
+        // Echo suppression: we're about to write to the clipboard ourselves
+        // (from an incoming clip). Set suppressOutgoing FIRST so the
+        // OnPrimaryClipChangedListener (which fires asynchronously on the main
+        // thread after setPrimaryClip returns) sees the flag and does NOT
+        // resend this same text back to the relay. Also record lastSentText
+        // as a second line of defence against any late listener fire. The
+        // flag is cleared 500ms later via the main handler.
+        suppressOutgoing = true
+        lastSentText = text
+        try {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            // ClipData.newPlainText preserves the raw string including \n and
+            // leading whitespace, so indentation survives into the target app.
+            clipboard.setPrimaryClip(ClipData.newPlainText("CrossPaste", text))
+        } catch (e: Exception) {
+            Log.e(TAG, "writeToClipboard failed", e)
+        } finally {
+            handler.postDelayed({ suppressOutgoing = false }, 500)
+        }
+        val preview = if (text.length > 40) text.take(40).replace("\n", "\\n") + "..." else text.replace("\n", "\\n")
         updateNotification("Last: $preview")
         Log.i(TAG, "Wrote ${text.length} chars to clipboard")
     }
 
+    // ---- Outgoing clipboard (phone -> laptop) -----------------------------
+    private fun registerClipboardListener() {
+        if (clipboardManager == null) {
+            clipboardManager = getSystemService(ClipboardManager::class.java)
+        }
+        clipboardManager?.addPrimaryClipChangedListener(clipListener)
+        Log.i(TAG, "Clipboard listener registered (outgoing sync on)")
+    }
+
+    private fun unregisterClipboardListener() {
+        try { clipboardManager?.removePrimaryClipChangedListener(clipListener) } catch (e: Exception) {}
+        Log.i(TAG, "Clipboard listener unregistered")
+    }
+
     /**
-     * Schedule exactly one reconnect, replacing any previously-pending one.
-     * Uses the current backoffMs, then doubles it (capped at MAX_BACKOFF_MS).
-     * Backoff is NOT reset on onOpen - it resets only after a connection
-     * survives STABLE_RESET_MS (see resetBackoffRunnable), so rate-limited
-     * connections that close within milliseconds keep escalating: 2->4->8->
-     * 16->30s. This is what stops the flat "2s forever" storm.
+     * Called by the system when the primary clipboard changes. Encrypts the
+     * new text and sends it as a clip-encrypted message to the relay, which
+     * routes it to the other room member (the extension). Skipped when:
+     *   - suppressOutgoing is set (we just wrote it ourselves from an
+     *     incoming clip - sending it back would loop),
+     *   - not paired / not connected / no active key,
+     *   - the clip has no text (e.g. an image URI),
+     *   - the text equals the last thing we sent or received (dedupe).
      */
+    private fun onClipboardChanged() {
+        if (suppressOutgoing) return
+        if (!wsOpen || webSocket == null) return
+        if (!SecureStore.isPaired(this)) return
+        val key = activeKey ?: return
+        val cm = clipboardManager ?: return
+        if (!cm.hasPrimaryClip()) return
+        val item = cm.primaryClip?.getItemAt(0) ?: return
+        val text = item.text?.toString() ?: return     // null for non-text clips
+        if (text.isEmpty()) return
+        if (text == lastSentText) return                // dedupe echo
+        // Truncate so base64(ciphertext) stays under FCM's 4KB data limit
+        // (matches the extension's CLIP_MAX_CHARS).
+        val clipped = if (text.length > CLIP_MAX_CHARS) text.substring(0, CLIP_MAX_CHARS) else text
+        val enc = CryptoHelper.encrypt(key, clipped) ?: return
+        val code = SecureStore.pairCode(this) ?: return
+        sendJson(webSocket!!, mapOf(
+            "type" to "clip-encrypted",
+            "code" to code,
+            "nonce" to enc.first,
+            "ciphertext" to enc.second
+        ))
+        lastSentText = text
+        Log.i(TAG, "Sent outgoing clipboard ${text.length} chars (encrypted)")
+    }
+
     private fun scheduleReconnect() {
         if (!shouldReconnect) return
         handler.removeCallbacks(reconnectRunnable)
@@ -289,13 +543,6 @@ class ClipboardForegroundService : Service() {
         backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
     }
 
-    /**
-     * Build the /health URL from the WebSocket URL by swapping the scheme
-     * and appending /health. Examples:
-     *   wss://crosspaste-relay.onrender.com      -> https://...onrender.com/health
-     *   ws://192.168.1.10:8080                   -> http://192.168.1.10:8080/health
-     *   wss://relay.example.com/some/path        -> https://relay.example.com/health
-     */
     private fun buildHealthUrl(): String? {
         val stripped = relayUrl
             .replaceFirst("wss://", "https://")
@@ -307,11 +554,6 @@ class ClipboardForegroundService : Service() {
         return "$noPath/health"
     }
 
-    /**
-     * Async HTTP HEAD to /health. Runs on OkHttp's dispatcher thread so
-     * the main looper is never blocked. Failures are logged at WARN and
-     * otherwise ignored - keepalive is best-effort.
-     */
     private fun pingHealthEndpoint() {
         val healthUrl = buildHealthUrl() ?: run {
             Log.w(TAG, "Could not build health URL from $relayUrl")
@@ -320,11 +562,8 @@ class ClipboardForegroundService : Service() {
         val req = try {
             Request.Builder().url(healthUrl).head().build()
         } catch (e: Exception) {
-            Log.w(TAG, "Invalid health URL: $healthUrl")
-            return
+            Log.w(TAG, "Invalid health URL: $healthUrl"); return
         }
-        // Reuse the same OkHttp client (the pingInterval setting only
-        // affects WebSockets, so HTTP calls work normally).
         client?.newCall(req)?.enqueue(object : Callback {
             override fun onResponse(call: Call, response: Response) {
                 response.close()
@@ -342,8 +581,25 @@ class ClipboardForegroundService : Service() {
         handler.removeCallbacks(reconnectRunnable)
         handler.removeCallbacks(resetBackoffRunnable)
         keepAliveHandler.removeCallbacks(keepAliveRunnable)
+        unregisterClipboardListener()
         try { webSocket?.close(1000, "service destroyed") } catch (e: Exception) {}
         super.onDestroy()
+    }
+
+    // ---- helpers -----------------------------------------------------------
+    private fun fcmToken(): String? =
+        getSharedPreferences("crosspaste", MODE_PRIVATE).getString("fcm_token", null)
+
+    private fun sendJson(ws: WebSocket, fields: Map<String, Any?>) {
+        try {
+            val json = JSONObject()
+            for ((k, v) in fields) {
+                json.put(k, v ?: JSONObject.NULL)
+            }
+            ws.send(json.toString())
+        } catch (e: Exception) {
+            Log.e(TAG, "sendJson failed", e)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -354,8 +610,7 @@ class ClipboardForegroundService : Service() {
         ).apply {
             description = "Keeps the clipboard sync running in the background"
         }
-        val mgr = getSystemService(NotificationManager::class.java)
-        mgr.createNotificationChannel(channel)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -368,21 +623,33 @@ class ClipboardForegroundService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        val mgr = getSystemService(NotificationManager::class.java)
-        mgr.notify(NOTIFICATION_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java)
+            .notify(NOTIFICATION_ID, buildNotification(text))
     }
 
     companion object {
         const val ACTION_START = "com.crosspaste.app.START"
         const val ACTION_STOP = "com.crosspaste.app.STOP"
+        const val ACTION_PAIR_QR = "com.crosspaste.app.PAIR_QR"
+        const val ACTION_PAIR_CODE = "com.crosspaste.app.PAIR_CODE"
+        const val ACTION_UNPAIR = "com.crosspaste.app.UNPAIR"
         const val EXTRA_URL = "url"
+        const val EXTRA_QR_STRING = "qr_string"
+        const val EXTRA_CODE = "code"
         const val NOTIFICATION_ID = 1
         const val CHANNEL_ID = "crosspaste_service"
         const val TAG = "CrossPaste"
 
-        private const val INITIAL_BACKOFF_MS = 2000L       // 2s
-        private const val MAX_BACKOFF_MS = 30_000L         // 30s cap
-        private const val STABLE_RESET_MS = 10_000L        // connection must survive 10s before backoff resets
-        private const val KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000L  // 5 min
+        // Observable pairing state for PairingActivity to poll.
+        @Volatile var pairingState: String = "idle"     // idle | waiting | paired | error
+        @Volatile var pairingFingerprint: String = ""
+        @Volatile var pairingCodeDisplay: String = ""
+        @Volatile var pairingError: String = ""
+
+        private const val INITIAL_BACKOFF_MS = 2000L
+        private const val MAX_BACKOFF_MS = 30_000L
+        private const val STABLE_RESET_MS = 10_000L
+        private const val KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000L
+        private const val CLIP_MAX_CHARS = 2800   // keep base64(ciphertext) under FCM's 4KB data limit
     }
 }
