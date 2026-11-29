@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -111,6 +112,11 @@ class ClipboardForegroundService : Service() {
     private var clipboardManager: ClipboardManager? = null
     @Volatile private var suppressOutgoing = false
     @Volatile private var lastSentText: String? = null
+    // Clip copied while the socket was down. Buffered here and flushed on the
+    // next successful reconnect so a copy made offline isn't silently lost
+    // (the original cause of "copy on phone, paste on laptop" not working).
+    @Volatile private var pendingOutgoing: String? = null
+    @Volatile private var pendingOutgoingCode: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -178,6 +184,13 @@ class ClipboardForegroundService : Service() {
                 handleUnpair()
                 return START_NOT_STICKY
             }
+            ACTION_SEND_CLIPBOARD -> {
+                // Manual "Send clipboard now" (notification action). Forces a
+                // send of the current clipboard so the user can push explicitly
+                // and see whether transport is up. Keeps the service sticky.
+                sendClipboardNow()
+                return START_STICKY
+            }
         }
         return START_NOT_STICKY
     }
@@ -186,7 +199,11 @@ class ClipboardForegroundService : Service() {
     private fun handlePairQr(qrString: String) {
         val code = CryptoHelper.parseQueryParam(qrString, "code")
         val keyB64 = CryptoHelper.parseQueryParam(qrString, "key")
-        if (!CryptoHelper.isValidCode(code) || keyB64 == null) {
+        // code is String? here (parseQueryParam returns nullable). The explicit
+        // `code == null` guard lets Kotlin smart-cast code to non-null below, so
+        // beginPairing(code: String) type-checks. isValidCode(code) alone can't
+        // smart-cast because it accepts String?.
+        if (code == null || !CryptoHelper.isValidCode(code) || keyB64 == null) {
             pairingState = "error"
             pairingError = "Invalid QR (missing code or key)"
             Log.e(TAG, "pair QR parse failed: $qrString")
@@ -391,13 +408,29 @@ class ClipboardForegroundService : Service() {
             val code = SecureStore.pairCode(this)
             val keyB64 = SecureStore.activeKeyB64(this)
             if (code != null && keyB64 != null) {
-                activeKey = CryptoHelper.b64Decode(keyB64)
+                val key = CryptoHelper.b64Decode(keyB64)
+                activeKey = key
                 sendJson(ws, mapOf(
                     "type" to "pair-register",
                     "code" to code,
                     "fcmToken" to fcmToken()
                 ))
                 Log.i(TAG, "Re-joined room $code")
+                // Flush a clip copied while we were offline. The pair-register
+                // above is queued on the same socket and processed first, so the
+                // relay has us in the room before the clip routes. The relay
+                // also buffers the last clip for 60s catch-up, so an asleep
+                // extension still receives it.
+                val pending = pendingOutgoing
+                if (pending != null && pendingOutgoingCode == code) {
+                    sendEncryptedClip(ws, key, code, pending)
+                    lastSentText = pending
+                    pendingOutgoing = null
+                    pendingOutgoingCode = null
+                    Log.i(TAG, "Flushed queued clip (${pending.length} chars) on reconnect")
+                    val preview = if (pending.length > 40) pending.take(40).replace("\n", "\\n") + "..." else pending.replace("\n", "\\n")
+                    updateNotification("Connected - sent: $preview")
+                }
             }
         } else {
             // Legacy unpaired mode - register the FCM token globally.
@@ -510,9 +543,22 @@ class ClipboardForegroundService : Service() {
      *   - the clip has no text (e.g. an image URI),
      *   - the text equals the last thing we sent or received (dedupe).
      */
+    private fun sendEncryptedClip(ws: WebSocket, key: ByteArray, code: String, text: String) {
+        val enc = CryptoHelper.encrypt(key, text)
+        if (enc == null) {
+            Log.e(TAG, "encrypt failed for outgoing clip")
+            return
+        }
+        sendJson(ws, mapOf(
+            "type" to "clip-encrypted",
+            "code" to code,
+            "nonce" to enc.first,
+            "ciphertext" to enc.second
+        ))
+    }
+
     private fun onClipboardChanged() {
         if (suppressOutgoing) return
-        if (!wsOpen || webSocket == null) return
         if (!SecureStore.isPaired(this)) return
         val key = activeKey ?: return
         val cm = clipboardManager ?: return
@@ -524,16 +570,64 @@ class ClipboardForegroundService : Service() {
         // Truncate so base64(ciphertext) stays under FCM's 4KB data limit
         // (matches the extension's CLIP_MAX_CHARS).
         val clipped = if (text.length > CLIP_MAX_CHARS) text.substring(0, CLIP_MAX_CHARS) else text
-        val enc = CryptoHelper.encrypt(key, clipped) ?: return
         val code = SecureStore.pairCode(this) ?: return
-        sendJson(webSocket!!, mapOf(
-            "type" to "clip-encrypted",
-            "code" to code,
-            "nonce" to enc.first,
-            "ciphertext" to enc.second
-        ))
+        if (!wsOpen || webSocket == null) {
+            // Socket is down (e.g. the laptop was storming the shared IP and
+            // the relay rate-limited us, or Android dozed the connection).
+            // Buffer this clip instead of silently dropping it - it is flushed
+            // on the next successful reconnect (see onSocketOpen).
+            pendingOutgoing = clipped
+            pendingOutgoingCode = code
+            Log.i(TAG, "Socket down - queued ${clipped.length} chars to send on reconnect")
+            updateNotification("Offline - queued clip (reconnecting...)")
+            return
+        }
+        sendEncryptedClip(webSocket!!, key, code, clipped)
         lastSentText = text
         Log.i(TAG, "Sent outgoing clipboard ${text.length} chars (encrypted)")
+    }
+
+    /**
+     * Manual send (notification action "Send clipboard now"). Reads the current
+     * clipboard and pushes it immediately - works even if the auto listener
+     * didn't fire, and surfaces transport state in the notification (Offline /
+     * Sent / Not paired). If the socket is down, the clip is queued for the
+     * next reconnect instead of being dropped.
+     */
+    private fun sendClipboardNow() {
+        if (!SecureStore.isPaired(this)) {
+            updateNotification("Not paired - can't send")
+            return
+        }
+        val code = SecureStore.pairCode(this) ?: return
+        val key = activeKey ?: SecureStore.activeKey(this)
+        if (key == null) {
+            updateNotification("No key - can't send")
+            return
+        }
+        val cm = clipboardManager ?: getSystemService(ClipboardManager::class.java)
+        if (cm == null || !cm.hasPrimaryClip()) {
+            updateNotification("Clipboard empty")
+            return
+        }
+        val text = cm.primaryClip?.getItemAt(0)?.text?.toString()
+        if (text.isNullOrEmpty()) {
+            updateNotification("Clipboard has no text")
+            return
+        }
+        val clipped = if (text.length > CLIP_MAX_CHARS) text.substring(0, CLIP_MAX_CHARS) else text
+        if (!wsOpen || webSocket == null) {
+            pendingOutgoing = clipped
+            pendingOutgoingCode = code
+            updateNotification("Offline - queued ${clipped.length} chars")
+            Log.i(TAG, "Manual send: socket down, queued ${clipped.length} chars")
+            return
+        }
+        sendEncryptedClip(webSocket!!, key, code, clipped)
+        lastSentText = text
+        val preview = if (text.length > 40) text.take(40).replace("\n", "\\n") + "..." else text.replace("\n", "\\n")
+        updateNotification("Sent: $preview")
+        Log.i(TAG, "Manual send: ${clipped.length} chars")
     }
 
     private fun scheduleReconnect() {
@@ -614,11 +708,19 @@ class ClipboardForegroundService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
+        val sendIntent = Intent(this, ClipboardForegroundService::class.java).apply {
+            action = ACTION_SEND_CLIPBOARD
+        }
+        val sendPendingIntent = PendingIntent.getService(
+            this, 1, sendIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("CrossPaste")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
+            .addAction(R.drawable.ic_notification, "Send clipboard now", sendPendingIntent)
             .build()
     }
 
@@ -633,6 +735,7 @@ class ClipboardForegroundService : Service() {
         const val ACTION_PAIR_QR = "com.crosspaste.app.PAIR_QR"
         const val ACTION_PAIR_CODE = "com.crosspaste.app.PAIR_CODE"
         const val ACTION_UNPAIR = "com.crosspaste.app.UNPAIR"
+        const val ACTION_SEND_CLIPBOARD = "com.crosspaste.app.SEND_CLIPBOARD"
         const val EXTRA_URL = "url"
         const val EXTRA_QR_STRING = "qr_string"
         const val EXTRA_CODE = "code"

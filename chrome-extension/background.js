@@ -31,6 +31,7 @@ const DEFAULT_RELAY = 'ws://localhost:8080';
 const ALARM_NAME = 'crosspaste-keepalive';
 const INITIAL_BACKOFF_MS = 2000;
 const MAX_BACKOFF_MS = 30000;
+const STABLE_RESET_MS = 10000;   // reset backoff only after a connection stays open this long (see onopen)
 const CLIP_MAX_CHARS = 2800;   // keep base64(ciphertext) under FCM's 4KB limit
 
 // Pairing code alphabet: no 0/O/1/I/L to avoid read-back confusion.
@@ -42,6 +43,7 @@ let shouldConnect = true;
 let isConnecting = false;
 let backoffMs = INITIAL_BACKOFF_MS;
 let reconnectTimer = null;
+let stableResetTimer = null;   // clears backoff to INITIAL once a connection survives STABLE_RESET_MS
 
 // Pairing / crypto state (in memory; reloaded from storage on SW wake).
 let pairCode = null;            // current 6-char code
@@ -163,10 +165,16 @@ async function decryptClip(nonceB64, ciphertextB64) {
 chrome.storage.local.get(
     ['relayUrl', 'shouldConnect', 'paired', 'pairCode', 'activeKeyB64',
      'pairingInProgress', 'pairingCode', 'pairingSymKeyB64',
-     'pairingEcdhPrivB64', 'pairingEcdhPubB64'],
+     'pairingEcdhPrivB64', 'pairingEcdhPubB64', 'backoffMs'],
     async (result) => {
         if (result.relayUrl) relayUrl = result.relayUrl;
         if (typeof result.shouldConnect === 'boolean') shouldConnect = result.shouldConnect;
+        // Preserve backoff across SW evictions so a flapping relay doesn't
+        // restart at 2s on every wake and re-trigger the rate-limit storm.
+        // Backoff resets to 2s only after a connection proves stable.
+        if (typeof result.backoffMs === 'number' && result.backoffMs >= INITIAL_BACKOFF_MS) {
+            backoffMs = Math.min(result.backoffMs, MAX_BACKOFF_MS);
+        }
         chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
 
         // Resume an already-paired session: reload the AES key + code so
@@ -210,7 +218,13 @@ chrome.storage.local.get(
 
 chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name !== ALARM_NAME) return;
-    if (shouldConnect && !wsConnected() && !isConnecting) {
+    if (shouldConnect && wsConnected()) {
+        // Keep the WebSocket from going idle. Render's proxy (and the MV3
+        // service worker itself) will drop an idle connection, which seeds a
+        // reconnect -> rate-limit storm. A no-op ping every 30s keeps data
+        // flowing; the relay silently ignores unknown message types.
+        try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+    } else if (shouldConnect && !wsConnected() && !isConnecting) {
         console.log('CrossPaste: keepalive check - reconnecting');
         connectRelay();
     }
@@ -241,6 +255,7 @@ function connectRelay() {
     if (!shouldConnect) { updateBadge(); return; }
     if (isConnecting) return;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (stableResetTimer) { clearTimeout(stableResetTimer); stableResetTimer = null; }
     if (ws) {
         try { ws.onclose = null; ws.onerror = null; ws.onopen = null; ws.onmessage = null; ws.close(); } catch (e) {}
         ws = null;
@@ -251,16 +266,31 @@ function connectRelay() {
         ws = new WebSocket(relayUrl);
         ws.onopen = () => {
             isConnecting = false;
-            backoffMs = INITIAL_BACKOFF_MS;
+            // Do NOT reset backoff here. A connection whose onOpen fires can
+            // still be doomed - the relay closes rate-limited sockets right
+            // after the handshake, so resetting on open pinned backoff at 2s
+            // and caused a connect/disconnect storm. Backoff is reset only
+            // after the connection survives STABLE_RESET_MS (matches the
+            // Android service's proven approach).
             console.log('CrossPaste: connected to', relayUrl);
             updateBadge();
             // On every (re)connect, re-join our room so the relay routes our
             // encrypted clips correctly. If pairing is in progress, that room
             // is the pairing code; if paired, it's the stored code.
             if (pairCode) sendPairRegister();
+            if (stableResetTimer) clearTimeout(stableResetTimer);
+            stableResetTimer = setTimeout(() => {
+                stableResetTimer = null;
+                if (wsConnected()) {
+                    backoffMs = INITIAL_BACKOFF_MS;
+                    persistBackoff();
+                    console.log('CrossPaste: connection stable - backoff reset');
+                }
+            }, STABLE_RESET_MS);
         };
         ws.onmessage = (ev) => handleRelayMessage(ev.data);
         ws.onclose = () => {
+            if (stableResetTimer) { clearTimeout(stableResetTimer); stableResetTimer = null; }
             isConnecting = false;
             updateBadge();
             if (!shouldConnect) return;
@@ -276,6 +306,10 @@ function connectRelay() {
     }
 }
 
+function persistBackoff() {
+    try { chrome.storage.local.set({ backoffMs }); } catch (e) {}
+}
+
 function scheduleReconnect() {
     if (!shouldConnect) return;
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -284,6 +318,7 @@ function scheduleReconnect() {
         connectRelay();
     }, backoffMs);
     backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+    persistBackoff();   // survive SW eviction so the next wake doesn't restart at 2s
 }
 
 function sendRaw(obj) {
@@ -536,22 +571,100 @@ chrome.runtime.onInstalled.addListener(() => {
     });
 });
 
+// Extracts the active selection from the page, including from code editors
+// (Monaco/CodeMirror/Ace) whose selection lives in an internal model and is
+// invisible to window.getSelection(). MUST run in the page's main world
+// (world: 'MAIN') - the editor APIs are on window.monaco / window.ace etc.,
+// which the extension's isolated content-script world cannot see.
+function extractEditorSelection() {
+    // Monaco (CodeChef IDE, LeetCode, GitHub code editor, vscode.dev).
+    try {
+        if (window.monaco && window.monaco.editor) {
+            const editors = window.monaco.editor.getEditors();
+            const ed = (editors.find(function(e) { return e.hasTextFocus && e.hasTextFocus(); })) || editors[0];
+            if (ed) {
+                const model = ed.getModel();
+                const sels = ed.getSelections();
+                if (model && sels && sels.length) {
+                    let t = '';
+                    for (const s of sels) t += model.getValueInRange(s);
+                    if (t) return t;
+                }
+            }
+        }
+    } catch (e) {}
+    // CodeMirror 6.
+    try {
+        const el = document.querySelector('.cm-editor');
+        if (el) {
+            const view = el.CodeMirror6 || (el.cmView && el.cmView.view);
+            if (view && view.state && view.state.selection) {
+                let t = '';
+                for (const r of view.state.selection.ranges) {
+                    t += view.state.doc.sliceString(r.from, r.to);
+                }
+                if (t) return t;
+            }
+        }
+    } catch (e) {}
+    // CodeMirror 5.
+    try {
+        if (window.CodeMirror) {
+            const els = document.querySelectorAll('.CodeMirror');
+            for (const el of els) {
+                const cm = el.CodeMirror;
+                if (cm) { const t = cm.getSelection(); if (t) return t; }
+            }
+        }
+    } catch (e) {}
+    // Ace.
+    try {
+        if (window.ace && window.ace.edit) {
+            const els = document.querySelectorAll('.ace_editor');
+            for (const el of els) {
+                const ed = window.ace.edit(el);
+                if (ed) {
+                    const t = ed.getSession().getTextRange(ed.getSelection().getRange());
+                    if (t) return t;
+                }
+            }
+        }
+    } catch (e) {}
+    // Fallback: focused textarea/input selection, then DOM selection (preserves
+    // \n for plain <pre>/text where getSelection works).
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')
+        && typeof ae.selectionStart === 'number'
+        && typeof ae.selectionEnd === 'number'
+        && ae.selectionEnd > ae.selectionStart) {
+        const sel = ae.value.substring(ae.selectionStart, ae.selectionEnd);
+        if (sel) return sel;
+    }
+    const s = window.getSelection();
+    return s ? s.toString() : '';
+}
+
 chrome.contextMenus.onClicked.addListener(async (info) => {
     if (info.menuItemId !== 'send-selection') return;
-    // Prefer the live DOM selection over info.selectionText: Chrome's
-    // contextMenus selectionText can flatten newlines in selections from
-    // syntax-highlighted or table-based HTML, so multi-line code arrives as
-    // one line. window.getSelection().toString() preserves \n reliably.
-    // activeTab (granted on the context-menu click) authorizes the inject.
+    // info.selectionText can flatten newlines / miss code-editor selections, so
+    // inject into the page's MAIN world and ask the editor's own API for the
+    // real selection. allFrames covers editors in iframes. activeTab (granted
+    // on the context-menu click) authorizes the injection.
     let text = info.selectionText || '';
     if (info.tabId != null) {
         try {
-            const [res] = await chrome.scripting.executeScript({
-                target: { tabId: info.tabId },
-                func: () => window.getSelection().toString()
+            const results = await chrome.scripting.executeScript({
+                target: { tabId: info.tabId, allFrames: true },
+                world: 'MAIN',
+                func: extractEditorSelection
             });
-            if (res && typeof res.result === 'string' && res.result.length > 0) {
-                text = res.result;
+            if (Array.isArray(results)) {
+                for (const r of results) {
+                    if (r && typeof r.result === 'string' && r.result.length > 0) {
+                        text = r.result;
+                        break;
+                    }
+                }
             }
         } catch (e) { /* restricted page (chrome://, web store) - use selectionText */ }
     }

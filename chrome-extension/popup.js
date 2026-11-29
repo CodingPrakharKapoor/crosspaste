@@ -14,6 +14,7 @@ const statusDiv = document.getElementById('status');
 const toggleBtn = document.getElementById('toggleConn');
 const freeText = document.getElementById('freeText');
 const sendTextBtn = document.getElementById('sendText');
+const sendClipboardBtn = document.getElementById('sendClipboard');
 const qrBtn = document.getElementById('qrBtn');
 const qrWrap = document.getElementById('qrWrap');
 const qrImg = document.getElementById('qrImg');
@@ -104,6 +105,42 @@ sendTextBtn.addEventListener('click', () => {
             setTimeout(refresh, 2000);
         }
     });
+});
+
+// "Send clipboard to phone" — reads the OS clipboard and sends it. This is the
+// reliable path for multi-line code: copy with Ctrl+C from ANY source (a code
+// editor like CodeChef/LeetCode's Monaco, a terminal, an IDE) and the full
+// multi-line text lands on the clipboard intact, unlike the right-click "Send
+// selection" path whose window.getSelection() collapses multi-line selections
+// in code editors down to a single line. The popup is focused and this click
+// is a user gesture, so navigator.clipboard.readText() works (clipboardRead
+// permission is declared in the manifest).
+sendClipboardBtn.addEventListener('click', async () => {
+    sendClipboardBtn.disabled = true;
+    try {
+        const text = await navigator.clipboard.readText();
+        if (!text) {
+            statusDiv.className = 'status warn';
+            statusDiv.textContent = 'Clipboard is empty.';
+            return;
+        }
+        chrome.runtime.sendMessage({ type: 'send-text', text }, (resp) => {
+            if (resp && resp.ok) {
+                statusDiv.className = 'status ok';
+                statusDiv.textContent = '✓ Sent clipboard (' + text.length + ' chars)';
+                setTimeout(refresh, 1500);
+            } else {
+                statusDiv.className = 'status err';
+                statusDiv.textContent = '✗ Not connected — click "Start connection" first.';
+                setTimeout(refresh, 2000);
+            }
+        });
+    } catch (e) {
+        statusDiv.className = 'status err';
+        statusDiv.textContent = '✗ Could not read clipboard: ' + String(e);
+    } finally {
+        sendClipboardBtn.disabled = false;
+    }
 });
 
 qrBtn.addEventListener('click', () => {

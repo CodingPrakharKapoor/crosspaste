@@ -8,9 +8,9 @@ import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.journeyapps.barcodescanner.IntentIntegrator
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 /**
  * Phone-side pairing UI.
@@ -45,12 +45,15 @@ class PairingActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var polling = false
 
-    private val scanLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        val ir = IntentIntegrator.parseActivityResult(result.resultCode, result.data)
-        if (ir != null && ir.contents != null) {
-            onQrScanned(ir.contents)
+    // ScanContract is zxing-android-embedded 4.x's replacement for the removed
+    // IntentIntegrator. It launches the bundled CaptureActivity and returns a
+    // ScanIntentResult whose .contents is the scanned string (or null if the
+    // user backed out). Assigning to a local val first so Kotlin smart-casts
+    // the non-null case for onQrScanned(text: String).
+    private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val text = result.contents
+        if (text != null) {
+            onQrScanned(text)
         } else {
             setStatus("Scan cancelled.")
         }
@@ -68,12 +71,13 @@ class PairingActivity : AppCompatActivity() {
 
         scanBtn.setOnClickListener {
             ensureServiceStarted()
-            val integrator = IntentIntegrator(this)
-            integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-            integrator.setPrompt("Scan the QR shown on your computer")
-            integrator.setBeepEnabled(true)
-            integrator.setOrientationLocked(false)
-            scanLauncher.launch(integrator.createScanIntent())
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(setOf("QR_CODE"))
+                setPrompt("Scan the QR shown on your computer")
+                setBeepEnabled(true)
+                setOrientationLocked(false)
+            }
+            scanLauncher.launch(options)
         }
 
         pairCodeBtn.setOnClickListener {
