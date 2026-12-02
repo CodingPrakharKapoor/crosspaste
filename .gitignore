@@ -1,25 +1,29 @@
-# Phase 1
-phase1/mock-relay/node_modules/
-phase1/crosspaste-app/
-
-# Phase 2A
-phase2a/android-sdk/
-phase2a/gradle-dist/
-phase2a/app-project/.gradle/
-phase2a/app-project/app/build/
-phase2a/app-project/local.properties
-
-# Phase 2B (live code)
+﻿# Android SDK + Gradle dist (NEVER commit these — they're environment deps)
 app-android/android-sdk/
 app-android/gradle-dist/
+
+# Android / Gradle build output
 app-android/.gradle/
+app-android/build/
 app-android/app/build/
-app-android/app/google-services.json
+app-android/.cxx/
+app-android/captures/
 app-android/local.properties
+app-android/.idea/
+app-android/*.iml
+
+# Node / Relay
 relay/node_modules/
 relay/firebase-service-account.json
+relay/.env
 
-# General
-*.apk
+# Packaging
 *.zip
+*.crx
+*.pem
+
+# OS / editor
 .DS_Store
+Thumbs.db
+*.log
+.vscode/

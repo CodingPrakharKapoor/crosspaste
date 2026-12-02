@@ -32,6 +32,7 @@ function refresh() {
         updateStatus(resp);
         updateToggleButton(resp.shouldConnect);
         updatePairStatus(resp);
+        updateRecvStatus(resp);
     });
 }
 
@@ -62,6 +63,26 @@ function updatePairStatus(resp) {
     } else {
         pairStatusDiv.className = 'status';
         pairStatusDiv.textContent = 'Not paired. Click "Pair device" to set up encrypted sync with your phone.';
+    }
+}
+
+function updateRecvStatus(resp) {
+    const el = document.getElementById('recvStatus');
+    if (!el) return;
+    const lr = resp.lastReceive;
+    if (!lr || !lr.ts) {
+        el.className = 'status';
+        el.textContent = 'Nothing received yet. (Copy text on the phone, tap "Send clipboard now", then reopen this popup.)';
+        return;
+    }
+    const agoSec = Math.max(0, Math.round((Date.now() - lr.ts) / 1000));
+    const agoStr = agoSec < 60 ? agoSec + 's ago' : Math.round(agoSec / 60) + 'min ago';
+    if (lr.ok) {
+        el.className = 'status ok';
+        el.textContent = '✓ Received ' + lr.len + ' chars ' + agoStr + (lr.method ? ' (wrote via ' + lr.method + ')' : ' (wrote OK)');
+    } else {
+        el.className = 'status err';
+        el.textContent = '✗ Received ' + agoStr + ' but WRITE FAILED: ' + (lr.error || 'unknown error');
     }
 }
 

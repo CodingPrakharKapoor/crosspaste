@@ -28,6 +28,25 @@
             android:exported="false"
             android:parentActivityName=".MainActivity" />
 
+        <!-- Small foreground dialog launched by the "Send clipboard now"
+             notification action. On Android 10+ a background service cannot
+             read the clipboard, and a fully-transparent content-less window is
+             not reliably treated as focused either - so this is a real dialog
+             window with content, which IS focused. It reads the clipboard,
+             forwards the text to ClipboardForegroundService, then closes.
+
+             Own task (taskAffinity="" + FLAG_ACTIVITY_NEW_TASK in the
+             PendingIntent) so it never brings the app's MainActivity to the
+             foreground - the user sees only this brief dialog, not the app.
+             noHistory + excludeFromRecents keep it out of the back stack. -->
+        <activity
+            android:name=".ClipboardReaderActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Dialog" />
+
         <service
             android:name=".ClipboardForegroundService"
             android:exported="false"

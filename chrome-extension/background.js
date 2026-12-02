@@ -395,16 +395,26 @@ async function handleRelayMessage(data) {
             if (msg.code !== pairCode) return;
             if (!paired || !activeKey) {
                 console.log('CrossPaste: incoming clip but not paired/keyless - dropped');
+                lastReceive = { ts: Date.now(), len: 0, ok: false, method: '', error: 'dropped: not paired or no key' };
+                persistLastReceive();
                 return;
             }
             try {
                 const plain = await decryptClip(msg.nonce, msg.ciphertext);
-                if (plain == null) return;   // bad tag - dropped
-                const ok = await writeToSystemClipboard(plain);
-                console.log('CrossPaste: received + wrote clip', plain.length, 'chars (ok=' + ok + ')');
+                if (plain == null) {
+                    lastReceive = { ts: Date.now(), len: 0, ok: false, method: '', error: 'decrypt failed (bad auth tag - key mismatch?)' };
+                    persistLastReceive();
+                    return;
+                }
+                const wr = await writeToSystemClipboard(plain);
+                lastReceive = { ts: Date.now(), len: plain.length, ok: wr.ok, method: wr.method, error: wr.error };
+                persistLastReceive();
+                console.log('CrossPaste: received + wrote clip', plain.length, 'chars (ok=' + wr.ok + (wr.method ? ' via ' + wr.method : '') + (wr.error ? ' err=' + wr.error : '') + ')');
                 updateBadge();
             } catch (e) {
                 console.error('CrossPaste: receive/decrypt failed', e);
+                lastReceive = { ts: Date.now(), len: 0, ok: false, method: '', error: 'exception: ' + String(e) };
+                persistLastReceive();
             }
             return;
         }
@@ -528,14 +538,23 @@ async function sendToPhone(text) {
 // .writeText preserves \n and leading whitespace, so code indentation from
 // the phone arrives intact. The offscreen doc is created lazily and reused.
 let offscreenReady = false;
+// Last phone->laptop receive result. Surfaced in the popup so we can confirm
+// the offscreen clipboard write actually reached the OS clipboard - that write
+// is the ONE step the working laptop->phone direction never exercises, so it
+// has to be observable on its own. Persisted to storage so it survives SW
+// eviction (a fresh SW otherwise shows "(none)" right after receiving).
+let lastReceive = { ts: 0, len: 0, ok: false, method: '', error: '' };
+function persistLastReceive() {
+    try { chrome.storage.local.set({ lastReceive }); } catch (e) {}
+}
 async function ensureOffscreen() {
-    if (offscreenReady) return;
+    if (offscreenReady) return true;
     // hasDocument() is the supported way to check; older Chrome lacks it, so
     // fall through to createDocument (which rejects harmlessly if it exists).
     try {
         if (chrome.offscreen.hasDocument && await chrome.offscreen.hasDocument()) {
             offscreenReady = true;
-            return;
+            return true;
         }
     } catch (e) { /* hasDocument not available - try create below */ }
     try {
@@ -545,20 +564,37 @@ async function ensureOffscreen() {
             justification: 'Write decrypted clipboard text received from the paired phone.'
         });
         offscreenReady = true;
+        return true;
     } catch (e) {
-        // E.g. "Only a single offscreen document may be created" - treat as ready.
-        offscreenReady = true;
+        // "Only a single offscreen document may be created" means a previous SW
+        // lifetime already created it (offscreen docs persist across evictions)
+        // - treat as ready. Any OTHER error means the doc really didn't get
+        // created; do NOT mark ready, so the next write retries instead of
+        // silently no-op'ing forever (the old bug).
+        const s = String((e && e.message) || e);
+        if (/single offscreen|already exists/i.test(s)) {
+            offscreenReady = true;
+            return true;
+        }
+        console.error('CrossPaste: offscreen createDocument failed:', s);
+        return false;
     }
 }
 
 async function writeToSystemClipboard(text) {
     try {
-        await ensureOffscreen();
+        const ready = await ensureOffscreen();
+        if (!ready) {
+            return { ok: false, method: '', error: 'offscreen document not created' };
+        }
         const resp = await chrome.runtime.sendMessage({ type: 'write-clipboard', text });
-        return !!(resp && resp.ok);
+        if (resp && resp.ok) {
+            return { ok: true, method: resp.method || 'unknown', error: '' };
+        }
+        return { ok: false, method: '', error: (resp && resp.error) || 'write-clipboard: no response (offscreen listener missing?)' };
     } catch (e) {
         console.error('CrossPaste: clipboard write failed', e);
-        return false;
+        return { ok: false, method: '', error: String(e) };
     }
 }
 
@@ -674,17 +710,30 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 // ---- popup / pair-page messages --------------------------------------------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'get-status') {
-        sendResponse({
-            connected: wsConnected(),
-            isConnecting,
-            shouldConnect,
-            relayUrl,
-            backoffMs,
-            paired,
-            pairCode,
-            pairingInProgress: !paired && !!pairCode
-        });
-        return true;
+        (async () => {
+            // lastReceive is persisted so it survives SW eviction (otherwise a
+            // freshly-restarted SW reports "(none)" even right after a
+            // receive). Prefer the in-memory value; fall back to storage.
+            let lr = lastReceive;
+            if (!lr || !lr.ts) {
+                try {
+                    const r = await chrome.storage.local.get('lastReceive');
+                    if (r && r.lastReceive) lr = r.lastReceive;
+                } catch (e) {}
+            }
+            sendResponse({
+                connected: wsConnected(),
+                isConnecting,
+                shouldConnect,
+                relayUrl,
+                backoffMs,
+                paired,
+                pairCode,
+                pairingInProgress: !paired && !!pairCode,
+                lastReceive: lr || { ts: 0, len: 0, ok: false, method: '', error: '' }
+            });
+        })();
+        return true;   // async
     }
     if (msg.type === 'set-relay' && msg.url) {
         relayUrl = msg.url;

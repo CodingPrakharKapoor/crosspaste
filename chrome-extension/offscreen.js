@@ -11,12 +11,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: 'bad message' });
         return false;
     }
-    // navigator.clipboard.writeText resolves/rejects on the offscreen
-    // document's own context. Return true to keep the message channel open
-    // for the async response.
+    // The offscreen document is never focused and there is no user gesture, so
+    // navigator.clipboard.writeText() can reject with NotAllowedError on some
+    // Chrome versions. Try it first (works when the clipboardWrite permission +
+    // the CLIPBOARD offscreen reason grant access); on failure fall back to a
+    // hidden <textarea> + document.execCommand('copy'), which uses a different
+    // code path and often succeeds where the async Clipboard API does not.
+    // Report exactly which path won (method) or the combined error so the
+    // background can surface it in the popup for diagnosis.
     navigator.clipboard.writeText(msg.text).then(
-        () => sendResponse({ ok: true }),
-        (e) => sendResponse({ ok: false, error: String(e) })
+        () => sendResponse({ ok: true, method: 'navigator.clipboard' }),
+        (navErr) => {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = msg.text;
+                ta.style.position = 'fixed';
+                ta.style.top = '0';
+                ta.style.left = '0';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                if (ok) {
+                    sendResponse({ ok: true, method: 'execCommand' });
+                } else {
+                    sendResponse({
+                        ok: false,
+                        error: 'navigator.clipboard: ' + String(navErr) + ' | execCommand returned false'
+                    });
+                }
+            } catch (execErr) {
+                sendResponse({
+                    ok: false,
+                    error: 'navigator.clipboard: ' + String(navErr) + ' | execCommand threw: ' + String(execErr)
+                });
+            }
+        }
     );
     return true;
 });

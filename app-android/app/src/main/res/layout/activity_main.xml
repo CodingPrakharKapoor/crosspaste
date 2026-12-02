@@ -1,107 +1,176 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- Root is a ScrollView so the WHOLE screen is reachable. Previously a plain
+     LinearLayout; once the 220dp diagnostic box was added (v7) it pushed the
+     Pair button + pair-status banner below the fold with no way to scroll,
+     so pairing became impossible. ScrollView fixes that. fillViewport=true
+     stretches the inner LinearLayout to the viewport height when content is
+     short, so the padding still looks right. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="20dp">
-
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="CrossPaste"
-        android:textSize="28sp"
-        android:textStyle="bold"
-        android:layout_marginTop="20dp" />
-
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="Phase 2B - cloud relay + FCM push"
-        android:textSize="14sp"
-        android:textColor="#666666"
-        android:layout_marginBottom="24dp" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Relay URL or IP"
-        android:textSize="13sp"
-        android:textColor="#333333"
-        android:layout_marginBottom="6dp" />
+    android:fillViewport="true">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:layout_marginBottom="16dp">
+        android:orientation="vertical"
+        android:padding="20dp">
 
-        <EditText
-            android:id="@+id/ipInput"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:hint="wss://crosspaste-relay.onrender.com or 192.168.1.10"
-            android:inputType="textUri"
-            android:singleLine="true" />
-
-        <Button
-            android:id="@+id/startBtn"
+        <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Start" />
+            android:text="CrossPaste"
+            android:textSize="28sp"
+            android:textStyle="bold"
+            android:layout_marginTop="20dp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Phase 2B - cloud relay + FCM push"
+            android:textSize="14sp"
+            android:textColor="#666666"
+            android:layout_marginBottom="24dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Relay URL or IP"
+            android:textSize="13sp"
+            android:textColor="#333333"
+            android:layout_marginBottom="6dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="16dp">
+
+            <EditText
+                android:id="@+id/ipInput"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="wss://crosspaste-relay.onrender.com or 192.168.1.10"
+                android:inputType="textUri"
+                android:singleLine="true" />
+
+            <Button
+                android:id="@+id/startBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Start" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/stopBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Stop service"
+            android:layout_marginBottom="16dp" />
+
+        <!-- Pairing moved UP: pairing is a prerequisite for sending, so it sits
+             directly above "Send clipboard now" instead of buried at the bottom.
+             Before this fix the Pair button was off-screen and unreachable. -->
+        <Button
+            android:id="@+id/pairBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Pair device (encrypted sync)"
+            android:layout_marginBottom="8dp" />
+
+        <TextView
+            android:id="@+id/pairStatusText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Pairing: checking…"
+            android:textSize="12sp"
+            android:textColor="#666666"
+            android:padding="8dp"
+            android:background="#F5F5F5"
+            android:layout_marginBottom="16dp" />
+
+        <Button
+            android:id="@+id/sendClipBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Send clipboard now"
+            android:layout_marginBottom="4dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="If the notification action says &quot;Clipboard empty&quot; (some phones block it), open this app and tap the button above after copying text."
+            android:textSize="12sp"
+            android:textColor="#888888"
+            android:lineSpacingExtra="2dp"
+            android:layout_marginBottom="16dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="6dp">
+
+            <Button
+                android:id="@+id/diagBtn"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Diagnose clipboard" />
+
+            <Button
+                android:id="@+id/copyDiagBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Copy diagnostic" />
+        </LinearLayout>
+
+        <!-- diagText is a plain wrap_content TextView (no inner ScrollView).
+             The previous nested-ScrollView design made it impossible to scroll
+             WITHIN the box, so the Send-path sections below the top were never
+             visible - the user only ever saw Device + Clipboard and assumed
+             that was the whole output. Now the full diagnostic renders at its
+             natural height and the page ScrollView reveals every section. -->
+        <TextView
+            android:id="@+id/diagText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="(Copy some text, then tap Diagnose clipboard)"
+            android:textSize="11sp"
+            android:textColor="#222222"
+            android:fontFamily="monospace"
+            android:padding="10dp"
+            android:background="#F5F5F5"
+            android:layout_marginBottom="16dp" />
+
+        <TextView
+            android:id="@+id/tokenText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="FCM token: fetching…"
+            android:textSize="12sp"
+            android:textColor="#666666"
+            android:padding="8dp"
+            android:background="#F5F5F5"
+            android:layout_marginBottom="12dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="After tapping Start, the notification appears. Paste works on Wi-Fi, mobile data, or any network - the phone just needs internet."
+            android:textSize="13sp"
+            android:lineSpacingExtra="2dp"
+            android:padding="12dp"
+            android:background="#F5F5F5" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Tip: enter the Render URL (wss://...) to use the cloud relay from anywhere. Or enter a bare IP like 192.168.1.10 to use a laptop on the same Wi-Fi."
+            android:textSize="12sp"
+            android:textColor="#888888"
+            android:lineSpacingExtra="2dp" />
     </LinearLayout>
-
-    <Button
-        android:id="@+id/stopBtn"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Stop service"
-        android:layout_marginBottom="16dp" />
-
-    <Button
-        android:id="@+id/pairBtn"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Pair device (encrypted sync)"
-        android:layout_marginBottom="8dp" />
-
-    <TextView
-        android:id="@+id/pairStatusText"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="Pairing: checking…"
-        android:textSize="12sp"
-        android:textColor="#666666"
-        android:padding="8dp"
-        android:background="#F5F5F5"
-        android:layout_marginBottom="12dp" />
-
-    <TextView
-        android:id="@+id/tokenText"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="FCM token: fetching…"
-        android:textSize="12sp"
-        android:textColor="#666666"
-        android:padding="8dp"
-        android:background="#F5F5F5"
-        android:layout_marginBottom="12dp" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="After tapping Start, the notification appears. Paste works on Wi-Fi, mobile data, or any network - the phone just needs internet."
-        android:textSize="13sp"
-        android:lineSpacingExtra="2dp"
-        android:padding="12dp"
-        android:background="#F5F5F5" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="16dp"
-        android:text="Tip: enter the Render URL (wss://...) to use the cloud relay from anywhere. Or enter a bare IP like 192.168.1.10 to use a laptop on the same Wi-Fi."
-        android:textSize="12sp"
-        android:textColor="#888888"
-        android:lineSpacingExtra="2dp" />
-</LinearLayout>
+</ScrollView>

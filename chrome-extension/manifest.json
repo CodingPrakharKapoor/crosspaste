@@ -3,7 +3,7 @@
   "name": "CrossPaste",
   "version": "0.5.1",
   "description": "Bidirectional clipboard sync between your laptop and phone. End-to-end encrypted via device pairing.",
-  "permissions": ["contextMenus", "activeTab", "scripting", "storage", "alarms", "offscreen", "clipboardRead"],
+  "permissions": ["contextMenus", "activeTab", "scripting", "storage", "alarms", "offscreen", "clipboardRead", "clipboardWrite"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"

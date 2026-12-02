@@ -137,12 +137,14 @@ class ClipboardForegroundService : Service() {
                 try { webSocket?.close(1000, "user stopped") } catch (e: Exception) {}
                 webSocket = null
                 wsOpen = false
+                diagWsOpen = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 relayUrl = intent.getStringExtra(EXTRA_URL) ?: ""
+                diagRelayUrl = relayUrl
                 if (relayUrl.isEmpty()) {
                     stopSelf()
                     return START_NOT_STICKY
@@ -185,10 +187,25 @@ class ClipboardForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_SEND_CLIPBOARD -> {
-                // Manual "Send clipboard now" (notification action). Forces a
-                // send of the current clipboard so the user can push explicitly
-                // and see whether transport is up. Keeps the service sticky.
+                // Legacy direct path: reads the clipboard from the service
+                // context. On Android 10+ this CANNOT read the clipboard
+                // (background app restriction), so the notification now launches
+                // ClipboardReaderActivity -> ACTION_SEND_CLIPBOARD_TEXT instead.
+                // Kept as a fallback for older Android.
                 sendClipboardNow()
+                return START_STICKY
+            }
+            ACTION_SEND_CLIPBOARD_TEXT -> {
+                // The clipboard was read by ClipboardReaderActivity (which had
+                // foreground focus, so it CAN read the clipboard on Android
+                // 10+) and handed to us here. Send it now (or queue if down).
+                val text = intent.getStringExtra(EXTRA_CLIP_TEXT)
+                if (text.isNullOrEmpty()) {
+                    diagLastSend = "Clipboard empty - no text handed to service (read in activity returned null)"
+                    updateNotification("Clipboard empty - nothing to send")
+                } else {
+                    sendClipboardTextNow(text)
+                }
                 return START_STICKY
             }
         }
@@ -358,6 +375,7 @@ class ClipboardForegroundService : Service() {
                 if (ws !== webSocket) return
                 isConnecting = false
                 wsOpen = true
+                diagWsOpen = true
                 handler.removeCallbacks(resetBackoffRunnable)
                 handler.postDelayed(resetBackoffRunnable, STABLE_RESET_MS)
                 Log.i(TAG, "WebSocket open: $relayUrl")
@@ -374,6 +392,7 @@ class ClipboardForegroundService : Service() {
                 if (ws !== webSocket) return
                 isConnecting = false
                 wsOpen = false
+                diagWsOpen = false
                 handler.removeCallbacks(resetBackoffRunnable)
                 Log.i(TAG, "WebSocket closed: $code $reason")
                 updateNotification("Disconnected - reconnecting...")
@@ -384,6 +403,7 @@ class ClipboardForegroundService : Service() {
                 if (ws !== webSocket) return
                 isConnecting = false
                 wsOpen = false
+                diagWsOpen = false
                 handler.removeCallbacks(resetBackoffRunnable)
                 Log.e(TAG, "WebSocket failure", t)
                 updateNotification("Reconnecting...")
@@ -588,37 +608,53 @@ class ClipboardForegroundService : Service() {
     }
 
     /**
-     * Manual send (notification action "Send clipboard now"). Reads the current
-     * clipboard and pushes it immediately - works even if the auto listener
-     * didn't fire, and surfaces transport state in the notification (Offline /
-     * Sent / Not paired). If the socket is down, the clip is queued for the
-     * next reconnect instead of being dropped.
+     * Legacy manual-send path: reads the clipboard from the service context.
+     * On Android 10+ (API 29+) a background service CANNOT read the clipboard
+     * (only a focused app can), so this will report "no text" and the user
+     * should use the notification action - which launches ClipboardReaderActivity
+     * (a foreground activity) -> ACTION_SEND_CLIPBOARD_TEXT -> sendClipboardTextNow.
+     * Kept for older Android and as a fallback.
      */
     private fun sendClipboardNow() {
+        val cm = clipboardManager ?: getSystemService(ClipboardManager::class.java)
+        if (cm == null || !cm.hasPrimaryClip()) {
+            updateNotification("Clipboard empty - nothing to send")
+            return
+        }
+        val text = cm.primaryClip?.getItemAt(0)?.text?.toString()
+        if (text.isNullOrEmpty()) {
+            updateNotification("Clipboard has no text (Android 10+ blocks background reads - tap the notification action)")
+            return
+        }
+        sendClipboardTextNow(text)
+    }
+
+    /**
+     * Send a specific text string to the laptop right now (manual send). The
+     * text is supplied by the caller (ClipboardReaderActivity on Android 10+,
+     * or sendClipboardNow on older Android). Encrypts and sends over the
+     * WebSocket, or queues it for the next reconnect if the socket is down.
+     * Surfaces the result in the notification (Sent: / Offline - queued / Not
+     * paired / No key) so the user can see what happened.
+     */
+    private fun sendClipboardTextNow(text: String) {
         if (!SecureStore.isPaired(this)) {
+            diagLastSend = "Not paired - can't send (tap Pair device, pair with the laptop)"
             updateNotification("Not paired - can't send")
             return
         }
         val code = SecureStore.pairCode(this) ?: return
         val key = activeKey ?: SecureStore.activeKey(this)
         if (key == null) {
+            diagLastSend = "No key - pairing didn't finish the key exchange (unpair & re-pair)"
             updateNotification("No key - can't send")
-            return
-        }
-        val cm = clipboardManager ?: getSystemService(ClipboardManager::class.java)
-        if (cm == null || !cm.hasPrimaryClip()) {
-            updateNotification("Clipboard empty")
-            return
-        }
-        val text = cm.primaryClip?.getItemAt(0)?.text?.toString()
-        if (text.isNullOrEmpty()) {
-            updateNotification("Clipboard has no text")
             return
         }
         val clipped = if (text.length > CLIP_MAX_CHARS) text.substring(0, CLIP_MAX_CHARS) else text
         if (!wsOpen || webSocket == null) {
             pendingOutgoing = clipped
             pendingOutgoingCode = code
+            diagLastSend = "Offline - queued ${clipped.length} chars (socket not open - check URL/Start)"
             updateNotification("Offline - queued ${clipped.length} chars")
             Log.i(TAG, "Manual send: socket down, queued ${clipped.length} chars")
             return
@@ -626,6 +662,7 @@ class ClipboardForegroundService : Service() {
         sendEncryptedClip(webSocket!!, key, code, clipped)
         lastSentText = text
         val preview = if (text.length > 40) text.take(40).replace("\n", "\\n") + "..." else text.replace("\n", "\\n")
+        diagLastSend = "Sent ${clipped.length} chars (encrypted) - relay should route to laptop"
         updateNotification("Sent: $preview")
         Log.i(TAG, "Manual send: ${clipped.length} chars")
     }
@@ -708,10 +745,17 @@ class ClipboardForegroundService : Service() {
     }
 
     private fun buildNotification(text: String): Notification {
-        val sendIntent = Intent(this, ClipboardForegroundService::class.java).apply {
-            action = ACTION_SEND_CLIPBOARD
+        // Launch ClipboardReaderActivity (NOT the service directly): on Android
+        // 10+ only a focused app can read the clipboard. The activity is a real
+        // dialog window with content (so it gets focus), launched in its OWN
+        // task (FLAG_ACTIVITY_NEW_TASK + taskAffinity="") so it never brings
+        // the app's MainActivity to the foreground - the user sees only the
+        // brief "Sending..." dialog, not the app. It reads the clipboard, then
+        // hands the text to the service via ACTION_SEND_CLIPBOARD_TEXT.
+        val sendIntent = Intent(this, ClipboardReaderActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val sendPendingIntent = PendingIntent.getService(
+        val sendPendingIntent = PendingIntent.getActivity(
             this, 1, sendIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -736,6 +780,8 @@ class ClipboardForegroundService : Service() {
         const val ACTION_PAIR_CODE = "com.crosspaste.app.PAIR_CODE"
         const val ACTION_UNPAIR = "com.crosspaste.app.UNPAIR"
         const val ACTION_SEND_CLIPBOARD = "com.crosspaste.app.SEND_CLIPBOARD"
+        const val ACTION_SEND_CLIPBOARD_TEXT = "com.crosspaste.app.SEND_CLIPBOARD_TEXT"
+        const val EXTRA_CLIP_TEXT = "clip_text"
         const val EXTRA_URL = "url"
         const val EXTRA_QR_STRING = "qr_string"
         const val EXTRA_CODE = "code"
@@ -748,6 +794,15 @@ class ClipboardForegroundService : Service() {
         @Volatile var pairingFingerprint: String = ""
         @Volatile var pairingCodeDisplay: String = ""
         @Volatile var pairingError: String = ""
+
+        // Send-path diagnostic mirrors, read by MainActivity's Diagnose button.
+        // Volatile: written on the OkHttp thread / main thread, read from the
+        // activity. They surface WHY a manual send silently failed (not paired /
+        // no key / socket down / queued / sent) without needing logcat - the
+        // same on-screen approach that proved the clipboard read works.
+        @Volatile var diagWsOpen: Boolean = false
+        @Volatile var diagRelayUrl: String = ""
+        @Volatile var diagLastSend: String = ""
 
         private const val INITIAL_BACKOFF_MS = 2000L
         private const val MAX_BACKOFF_MS = 30_000L
