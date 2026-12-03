@@ -1,4 +1,4 @@
-// CrossPaste background service worker (MV3) - Phase 2B.3
+﻿// CrossPaste background service worker (MV3) - Phase 2B.3
 //
 // Pairing + end-to-end encryption on top of the Phase 2B.2 reconnect logic.
 //
@@ -804,3 +804,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return true;
     }
 });
+
+
+// NEW (auto-start): reconnect the WebSocket the moment Chrome launches.
+chrome.runtime.onStartup.addListener(() => {
+  chrome.storage.local.get(["room"], (r) => {
+    if (r.room) {
+      roomCode = r.room;
+      connect();
+      console.log("[crosspaste] onStartup: reconnected to room " + roomCode);
+    }
+  });
+});
+

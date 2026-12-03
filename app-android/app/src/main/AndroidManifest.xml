@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- NEW (auto-start): receive BOOT_COMPLETED so the foreground service
+         starts automatically after the phone reboots. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:allowBackup="true"
         android:label="@string/app_name"
@@ -28,17 +32,6 @@
             android:exported="false"
             android:parentActivityName=".MainActivity" />
 
-        <!-- Small foreground dialog launched by the "Send clipboard now"
-             notification action. On Android 10+ a background service cannot
-             read the clipboard, and a fully-transparent content-less window is
-             not reliably treated as focused either - so this is a real dialog
-             window with content, which IS focused. It reads the clipboard,
-             forwards the text to ClipboardForegroundService, then closes.
-
-             Own task (taskAffinity="" + FLAG_ACTIVITY_NEW_TASK in the
-             PendingIntent) so it never brings the app's MainActivity to the
-             foreground - the user sees only this brief dialog, not the app.
-             noHistory + excludeFromRecents keep it out of the back stack. -->
         <activity
             android:name=".ClipboardReaderActivity"
             android:exported="false"
@@ -52,7 +45,6 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- Firebase Messaging service — receives FCM pushes -->
         <service
             android:name=".CrossPasteFirebaseMessagingService"
             android:exported="false">
@@ -60,5 +52,29 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+
+        <!-- FileProvider for writing received images to clipboard -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- NEW (auto-start): boot receiver — fires the foreground service
+             after BOOT_COMPLETED, but only if the device is already paired. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
