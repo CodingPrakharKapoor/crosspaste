@@ -26,6 +26,13 @@ import org.json.JSONObject
 import java.io.IOException
 import java.security.KeyPair
 import java.util.concurrent.TimeUnit
+// Image-clip support (Phase 1: phone -> laptop). Used to read a clipboard
+// image URI, decode + downscale + PNG-encode it, and (incoming) hold a stub
+// for laptop -> phone image receive (Phase 2).
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import java.io.ByteArrayOutputStream
 
 /**
  * Foreground service: holds the WebSocket to the relay open while the app is
@@ -44,6 +51,17 @@ import java.util.concurrent.TimeUnit
  *   - Pairing progress is exposed via static volatile fields that
  *     PairingActivity polls (a foreground service + activity can't share
  *     memory directly; polling over a ~1s pairing is cheap and reliable).
+ *
+ * Image sync (Phase 1, phone -> laptop):
+ *   - onClipboardChanged now detects an image MIME on the clipboard BEFORE the
+ *     text branch (an image clip's item.text is null, so the old code silently
+ *     dropped images). It reads the URI, downscales to <=1920px, PNG-encodes,
+ *     AES-256-GCM encrypts the bytes (encryptBytes), and sends a
+ *     clip-encrypted envelope with {mime, w, h}. Capped at 2 MB PNG.
+ *   - Incoming image clips (laptop -> phone) are detected via mime and routed
+ *     to writeImageToClipboard, which is currently a stub (Phase 2 needs a
+ *     FileProvider content:// URI to put an image on the Android clipboard).
+ *     The bytes are dropped safely; text clips are unaffected.
  *
  * Phase 2B.2 reconnect fixes (preserved):
  *   1. Single reconnect job on a Handler (removeCallbacks before postDelayed).
@@ -487,16 +505,28 @@ class ClipboardForegroundService : Service() {
                 "clip-encrypted" -> {
                     val nonce = json.optString("nonce")
                     val ct = json.optString("ciphertext")
+                    // Image clips carry a mime field; route them to the byte
+                    // decrypt path. Text clips (no mime) keep the UTF-8 path.
+                    val mime = json.optString("mime", "")
                     val key = activeKey ?: SecureStore.activeKey(this)
                     if (key == null) {
                         Log.w(TAG, "Encrypted clip received but no active key - dropping")
                         return
                     }
-                    val plain = CryptoHelper.decrypt(key, nonce, ct)
-                    if (plain != null) {
-                        writeToClipboard(plain)
+                    if (mime.startsWith("image/")) {
+                        val bytes = CryptoHelper.decryptBytes(key, nonce, ct)
+                        if (bytes != null) {
+                            writeImageToClipboard(bytes, mime)
+                        } else {
+                            Log.w(TAG, "Encrypted image failed to decrypt (bad tag?) - dropped")
+                        }
                     } else {
-                        Log.w(TAG, "Encrypted clip failed to decrypt (bad tag?) - dropped")
+                        val plain = CryptoHelper.decrypt(key, nonce, ct)
+                        if (plain != null) {
+                            writeToClipboard(plain)
+                        } else {
+                            Log.w(TAG, "Encrypted clip failed to decrypt (bad tag?) - dropped")
+                        }
                     }
                 }
                 "clipboard" -> {
@@ -539,6 +569,19 @@ class ClipboardForegroundService : Service() {
         Log.i(TAG, "Wrote ${text.length} chars to clipboard")
     }
 
+    /**
+     * Receive an image clip on the phone (laptop -> phone, Phase 2). Writing an
+     * image to the Android clipboard requires a content:// URI exposed via a
+     * FileProvider (ClipData.newUri), which is not wired up yet. For now the
+     * decrypted bytes are logged + dropped with a notification; text clips and
+     * the phone -> laptop image path are unaffected. Phase 1 only sends images
+     * phone -> laptop, so in practice this stub just defends the receive path.
+     */
+    private fun writeImageToClipboard(pngBytes: ByteArray, mime: String) {
+        Log.w(TAG, "Image receive on phone not yet implemented (Phase 2) - ${pngBytes.size} bytes dropped")
+        updateNotification("Received image (phone receive = Phase 2) - dropped")
+    }
+
     // ---- Outgoing clipboard (phone -> laptop) -----------------------------
     private fun registerClipboardListener() {
         if (clipboardManager == null) {
@@ -562,6 +605,12 @@ class ClipboardForegroundService : Service() {
      *   - not paired / not connected / no active key,
      *   - the clip has no text (e.g. an image URI),
      *   - the text equals the last thing we sent or received (dedupe).
+     *
+     * Image clips (Phase 1): if the clipboard holds an image MIME, route to
+     * sendImageClip instead. This MUST run before the text branch because an
+     * image clip's item.text is null (the old code returned early and silently
+     * dropped images). Images are NOT buffered for offline send (too large for
+     * the pending-text slot) - the user is told to re-copy when connected.
      */
     private fun sendEncryptedClip(ws: WebSocket, key: ByteArray, code: String, text: String) {
         val enc = CryptoHelper.encrypt(key, text)
@@ -577,13 +626,108 @@ class ClipboardForegroundService : Service() {
         ))
     }
 
+    /**
+     * Send an image from the clipboard to the laptop (phone -> laptop, Phase 1).
+     * Reads the clip's image URI, decodes it, downscales so the longest edge is
+     * <= MAX_IMAGE_DIM, PNG-encodes it (lossless; matches what
+     * navigator.clipboard.write expects on the laptop), AES-256-GCM encrypts
+     * the PNG bytes, and sends a clip-encrypted envelope carrying {mime, w, h}
+     * so the extension writes it as a real image (ClipboardItem), not text.
+     *
+     * Capped at MAX_IMAGE_BYTES: anything bigger is dropped with a
+     * notification (never partially sent). Bitmaps are recycled to avoid
+     * heap pressure from repeated copies.
+     */
+    private fun sendImageClip(clip: ClipData, key: ByteArray, code: String) {
+        val item = clip.getItemAt(0)
+        val uri: Uri = item.uri ?: run {
+            Log.w(TAG, "Image clip has no URI - can't read")
+            updateNotification("Image has no URI - skipped")
+            return
+        }
+        val bmp: Bitmap? = try {
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+        } catch (e: Exception) {
+            Log.e(TAG, "decode image failed", e); null
+        }
+        if (bmp == null) {
+            updateNotification("Couldn't decode image - skipped")
+            return
+        }
+        val scaled = downscaleBitmap(bmp, MAX_IMAGE_DIM)
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
+        val png = baos.toByteArray()
+        try {
+            if (png.size > MAX_IMAGE_BYTES) {
+                updateNotification("Image too large (${png.size / 1024} KB > ${MAX_IMAGE_BYTES / 1024} KB) - skipped")
+                Log.w(TAG, "Image too large: ${png.size} bytes")
+                return
+            }
+            val enc = CryptoHelper.encryptBytes(key, png)
+            if (enc == null) {
+                Log.e(TAG, "encryptBytes failed for image")
+                updateNotification("Image encrypt failed - skipped")
+                return
+            }
+            sendJson(webSocket!!, mapOf(
+                "type" to "clip-encrypted",
+                "code" to code,
+                "mime" to "image/png",
+                "w" to scaled.width,
+                "h" to scaled.height,
+                "nonce" to enc.first,
+                "ciphertext" to enc.second
+            ))
+            updateNotification("Sent image ${scaled.width}x${scaled.height} (${png.size / 1024} KB)")
+            Log.i(TAG, "Sent image ${scaled.width}x${scaled.height} (${png.size} bytes encrypted)")
+        } finally {
+            if (bmp !== scaled) bmp.recycle()
+            scaled.recycle()
+        }
+    }
+
+    /** Scale so the longest edge <= maxDim; returns the same bitmap if small. */
+    private fun downscaleBitmap(bmp: Bitmap, maxDim: Int): Bitmap {
+        val longest = maxOf(bmp.width, bmp.height)
+        if (longest <= maxDim) return bmp
+        val scale = maxDim.toFloat() / longest
+        return Bitmap.createScaledBitmap(
+            bmp,
+            (bmp.width * scale).toInt().coerceAtLeast(1),
+            (bmp.height * scale).toInt().coerceAtLeast(1),
+            true
+        )
+    }
+
     private fun onClipboardChanged() {
         if (suppressOutgoing) return
         if (!SecureStore.isPaired(this)) return
         val key = activeKey ?: return
         val cm = clipboardManager ?: return
         if (!cm.hasPrimaryClip()) return
-        val item = cm.primaryClip?.getItemAt(0) ?: return
+        val clip = cm.primaryClip ?: return
+        val item = clip.getItemAt(0) ?: return
+        // Image clip? Detect BEFORE the text branch: an image clip's
+        // item.text is null, so the old code returned here and silently
+        // dropped every image. Route to the encrypted image path instead.
+        val desc = clip.description
+        val isImage = desc != null && (0 until desc.mimeTypeCount).any {
+            desc.getMimeType(it).startsWith("image/")
+        }
+        if (isImage) {
+            val code = SecureStore.pairCode(this) ?: return
+            if (!wsOpen || webSocket == null) {
+                // Images aren't buffered for offline send (too large for the
+                // pending-text slot). Surface it so the user re-copies when
+                // connected instead of assuming it delivered.
+                updateNotification("Offline - image not sent (re-copy when connected)")
+                Log.w(TAG, "Image copied while offline - not buffered, dropped")
+                return
+            }
+            sendImageClip(clip, key, code)
+            return
+        }
         val text = item.text?.toString() ?: return     // null for non-text clips
         if (text.isEmpty()) return
         if (text == lastSentText) return                // dedupe echo
@@ -809,5 +953,12 @@ class ClipboardForegroundService : Service() {
         private const val STABLE_RESET_MS = 10_000L
         private const val KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000L
         private const val CLIP_MAX_CHARS = 2800   // keep base64(ciphertext) under FCM's 4KB data limit
+
+        // ---- Image clip limits (phone -> laptop, Phase 1) -----------------
+        // Longest edge after downscale, and the max PNG byte size we'll send.
+        // Larger images are dropped (the relay catch-up buffer holds the blob
+        // for 60s; 2 MB keeps that + the WS frame comfortable).
+        private const val MAX_IMAGE_DIM = 1920
+        private const val MAX_IMAGE_BYTES = 2_000_000
     }
 }

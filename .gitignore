@@ -27,3 +27,5 @@ relay/.env
 Thumbs.db
 *.log
 .vscode/
+
+phase2a/app-project/build/

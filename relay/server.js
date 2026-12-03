@@ -1,4 +1,14 @@
-// CrossPaste relay v0.4.1 — bidirectional encrypted routing
+// CrossPaste relay v0.5.0 — bidirectional encrypted routing (text + images)
+//
+// v0.5.0 changes (image sync, phone -> laptop):
+//   - clip-encrypted now carries an optional {mime, w, h}. The relay forwards
+//     these verbatim (it already forwards the raw message string, so no parse
+//     change was needed) and stores them in the 60s catch-up buffer so a
+//     rejoining extension gets the image replayed with its mime intact.
+//   - FCM push is SKIPPED when mime is present: FCM's data payload is capped
+//     at ~4 KB, far below a 2 MB image. Offline phones miss image clips (only
+//     live WebSocket delivery works for images); text clips still push.
+//     The relay never decrypts (and couldn't) - mime is just a routing hint.
 //
 // v0.4.1 changes (phone -> laptop support):
 //   - Track ws.fcmToken on pair-register. A socket that registered an FCM
@@ -34,10 +44,11 @@
 //                         forwarded to other room members (ECDH pub-key
 //                         exchange, extension -> phone after it derives the
 //                         shared secret).
-//       clip-encrypted  {code, nonce, ciphertext}
+//       clip-encrypted  {code, nonce, ciphertext, mime?, w?, h?}
 //                         forwarded verbatim to other room members +
 //                         FCM-pushed to the room's registered phone tokens
-//                         (offline push). The relay cannot decrypt this.
+//                         (offline push, TEXT ONLY - images skip FCM).
+//                         The relay cannot decrypt this.
 //       pair-leave      {code}
 //                         remove sender from room + clear room phone tokens
 //                         (explicit unpair).
@@ -49,7 +60,7 @@
 //
 // Flow:
 //   Chrome extension ──wss──> relay ──wss──> phone   (room-routed, encrypted)
-//                          relay ──FCM──> phone      (push for offline phones)
+//                          relay ──FCM──> phone      (push for offline phones, text only)
 //
 // v0.3.3: log + rate-limit by real client IP (x-forwarded-for).
 // v0.3.2: per-IP connection rate limiting (5/10s, 30s cooldown).
@@ -62,7 +73,7 @@ const path = require('path');
 const os = require('os');
 
 const PORT = process.env.PORT || 8080;
-const VERSION = '0.4.1';
+const VERSION = '0.5.0';
 
 // ---- Firebase credentials --------------------------------------------------
 let serviceAccount;
@@ -98,7 +109,7 @@ admin.initializeApp({
 const phoneTokens = new Set();              // legacy global FCM tokens (unpaired)
 const rooms = new Map();                    // code -> Set<ws>  (transient)
 const roomPhoneTokens = new Map();          // code -> Set<fcmToken>  (persists for offline push)
-const roomLastClip = new Map();             // code -> {nonce, ciphertext, ts}  (encrypted catch-up, <60s)
+const roomLastClip = new Map();             // code -> {nonce, ciphertext, mime?, w?, h?, ts}  (encrypted catch-up, <60s)
 const ipConnectLog = new Map();             // ip -> [connection timestamps in ms]
 const ipCooldownUntil = new Map();          // ip -> ms timestamp; reject until then
 
@@ -249,15 +260,21 @@ wss.on('connection', (ws, req) => {
             // reconnects and would otherwise miss a phone clip sent while it
             // was asleep. Phones have FCM for offline delivery, so they don't
             // need catch-up (and would otherwise get their own clip echoed).
+            // v0.5.0: the buffer now carries mime/w/h so an image catch-up is
+            // replayed with its kind intact (the extension writes it as an
+            // image, not text).
             if (!msg.fcmToken) {
                 const last = roomLastClip.get(code);
                 if (last && (Date.now() - last.ts) < CLIP_CATCHUP_TTL_MS) {
                     try {
                         ws.send(JSON.stringify({
                             type: 'clip-encrypted', code,
-                            nonce: last.nonce, ciphertext: last.ciphertext
+                            nonce: last.nonce, ciphertext: last.ciphertext,
+                            mime: last.mime || undefined,
+                            w: last.w || undefined,
+                            h: last.h || undefined
                         }));
-                        console.log(`[~] Catch-up replay ${code} -> rejoining extension`);
+                        console.log(`[~] Catch-up replay ${code} -> rejoining extension${last.mime ? ' (image)' : ''}`);
                     } catch (e) {}
                 }
             }
@@ -289,9 +306,10 @@ wss.on('connection', (ws, req) => {
         }
 
         // ---- Encrypted clipboard (room-routed) ---------------------------
-        // Opaque blobs: {nonce, ciphertext} are base64. The relay forwards
-        // verbatim to other room members and FCM-pushes to the room's phones.
-        // It never decrypts (and couldn't: it has no key).
+        // Opaque blobs: {nonce, ciphertext} are base64, plus optional
+        // {mime, w, h} for image clips. The relay forwards verbatim to other
+        // room members and FCM-pushes to the room's phones. It never decrypts
+        // (and couldn't: it has no key).
         //
         // Direction handling (phone -> laptop support, v0.4.1):
         //   - Buffer the blob as the room's last clip so a reconnecting
@@ -301,18 +319,30 @@ wss.on('connection', (ws, req) => {
         //     the room's phones - that would echo the sender's own clip back
         //     to itself and loop. Extensions have no push channel, so a phone
         //     clip reaches them only over WebSocket (+ the catch-up buffer).
+        //
+        // Image handling (v0.5.0):
+        //   - When msg.mime is present the payload is an image. FCM is SKIPPED
+        //     entirely (FCM data payloads cap at ~4 KB; images are up to 2 MB).
+        //     The image still reaches a live extension over WebSocket and is
+        //     held in the 60s catch-up buffer for a reconnecting extension.
+        //     Offline phones simply miss image clips - acceptable for Phase 1.
         if (msg.type === 'clip-encrypted' && msg.code && msg.nonce && msg.ciphertext) {
             const wsDelivered = sendToOthersInRoom(msg.code, ws, raw.toString());
-            // Buffer for catch-up (encrypted blob; relay can't read it).
+            // Buffer for catch-up (encrypted blob; relay can't read it). Carry
+            // mime/w/h so an image catch-up replays with the right kind.
             roomLastClip.set(msg.code, {
                 nonce: msg.nonce,
                 ciphertext: msg.ciphertext,
+                mime: msg.mime || null,
+                w: msg.w || null,
+                h: msg.h || null,
                 ts: Date.now()
             });
             let pushSent = 0, pushFailed = 0;
             // Only push to phones when the sender is NOT a phone (i.e. the
-            // extension is sending a clip to an offline phone).
-            if (!ws.fcmToken) {
+            // extension is sending a clip to an offline phone) AND the payload
+            // is text (images are too big for FCM's 4 KB data limit).
+            if (!ws.fcmToken && !msg.mime) {
                 const tokens = roomPhoneTokens.get(msg.code);
                 if (tokens) {
                     for (const token of Array.from(tokens)) {
@@ -342,7 +372,9 @@ wss.on('connection', (ws, req) => {
                 }
             }
             const dir = ws.fcmToken ? 'phone->ext' : 'ext->phone';
-            console.log(`[>] Encrypted clip ${msg.code} (${dir}) ct=${msg.ciphertext.length}b | WS:${wsDelivered} FCM-ok:${pushSent} FCM-fail:${pushFailed}`);
+            const kind = msg.mime ? `image ${msg.w}x${msg.h}` : 'text';
+            const fcmNote = msg.mime ? ' [FCM skipped: image]' : '';
+            console.log(`[>] Encrypted clip ${msg.code} (${dir} ${kind}) ct=${msg.ciphertext.length}b | WS:${wsDelivered} FCM-ok:${pushSent} FCM-fail:${pushFailed}${fcmNote}`);
             return;
         }
 
@@ -434,6 +466,7 @@ server.listen(PORT, () => {
     console.log(`Rate limit: ${RATE_MAX_CONNS} conns / ${RATE_WINDOW_MS / 1000}s per IP, ${RATE_COOLDOWN_MS / 1000}s cooldown`);
     console.log(`Pairing rooms: clip-encrypted routes by code (bidirectional); relay never decrypts`);
     console.log(`Catch-up: last room clip replayed to a rejoining extension within ${CLIP_CATCHUP_TTL_MS / 1000}s`);
+    console.log(`Images: clip-encrypted may carry {mime,w,h}; FCM skipped for images (too large)`);
     console.log('');
     console.log('Listening for connections...');
 });

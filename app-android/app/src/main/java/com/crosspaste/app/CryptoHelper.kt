@@ -39,6 +39,12 @@ import javax.crypto.spec.SecretKeySpec
  *
  *   - base64 is standard (A-Za-z0-9+/ with = padding, no line breaks) to
  *     match the extension's btoa/atob.
+ *
+ *   - Byte overloads (encryptBytes / decryptBytes) are used for image clips,
+ *     where the plaintext is raw PNG bytes (not UTF-8 text). Same AES-256-GCM
+ *     path, same nonce/tag layout - only the input/return type differs, so a
+ *     phone-originated image decrypts in the extension's crypto.subtle and
+ *     vice versa.
  */
 object CryptoHelper {
     private const val TAG = "CrossPasteCrypto"
@@ -76,6 +82,26 @@ object CryptoHelper {
     }
 
     /**
+     * Decrypt raw bytes (image payloads). Counterpart to encryptBytes().
+     * Returns the plaintext ByteArray (e.g. PNG bytes), or null on GCM tag
+     * failure - the message must be dropped, never partially delivered.
+     */
+    fun decryptBytes(key: ByteArray, nonceB64: String, ciphertextB64: String): ByteArray? {
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, b64Decode(nonceB64))
+            )
+            cipher.doFinal(b64Decode(ciphertextB64))
+        } catch (e: Exception) {
+            Log.e(TAG, "decryptBytes failed (tag mismatch or bad key)", e)
+            null
+        }
+    }
+
+    /**
      * Encrypt a clip for outgoing delivery. Mirrors the extension's
      * encryptClip exactly: AES-256-GCM, 12-byte random nonce, 128-bit tag
      * appended to the ciphertext, both nonce and ciphertext base64 (NO_WRAP).
@@ -97,6 +123,31 @@ object CryptoHelper {
             Pair(b64Encode(nonce), b64Encode(ct))
         } catch (e: Exception) {
             Log.e(TAG, "encrypt failed", e)
+            null
+        }
+    }
+
+    /**
+     * Encrypt raw bytes (image payloads). Same AES-256-GCM path as encrypt(),
+     * but takes a ByteArray (PNG/JPEG bytes) instead of a UTF-8 String. Used
+     * for image clips where the plaintext is binary. The extension decrypts
+     * with crypto.subtle.decrypt AES-GCM into an ArrayBuffer and wraps it in
+     * a Blob for navigator.clipboard.write. Returns {nonceB64, ciphertextB64}.
+     */
+    fun encryptBytes(key: ByteArray, plaintext: ByteArray): Pair<String, String>? {
+        return try {
+            val nonce = ByteArray(NONCE_BYTES)
+            SecureRandom().nextBytes(nonce)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.ENCRYPT_MODE,
+                SecretKeySpec(key, "AES"),
+                GCMParameterSpec(GCM_TAG_BITS, nonce)
+            )
+            val ct = cipher.doFinal(plaintext)
+            Pair(b64Encode(nonce), b64Encode(ct))
+        } catch (e: Exception) {
+            Log.e(TAG, "encryptBytes failed", e)
             null
         }
     }
