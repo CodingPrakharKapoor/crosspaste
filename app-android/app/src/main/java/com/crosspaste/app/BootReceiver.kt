@@ -7,7 +7,8 @@ import android.os.Build
 import android.util.Log
 
 /**
- * Starts the clipboard foreground service after the phone finishes booting.
+ * Starts the clipboard foreground service after the phone finishes booting,
+ * and schedules the WorkManager heartbeat that keeps it alive afterwards.
  *
  * Registered in AndroidManifest.xml for BOOT_COMPLETED (+ QUICKBOOT_POWERON
  * so it also fires on devices with a custom bootloader).
@@ -37,6 +38,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
+        // Start the foreground service.
         val serviceIntent = Intent(context, ClipboardForegroundService::class.java)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -46,9 +48,12 @@ class BootReceiver : BroadcastReceiver() {
             }
         } catch (e: Exception) {
             // On Android 14+ background FGS start can be restricted in some OEM setups.
-            // Log it so the user can diagnose via logcat; the service will still start
-            // when the user opens the app.
+            // The HeartbeatWorker scheduled below will retry on the next 15-min cycle.
             Log.e("cp", "BootReceiver: failed to start service", e)
         }
+
+        // Schedule the periodic heartbeat so the service gets restarted
+        // if the OS kills it after boot.
+        HeartbeatWorker.schedule(context)
     }
 }
