@@ -100,5 +100,28 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
 </div>
 
 <script src="popup.js"></script>
+
+<!-- Appended by patch_popup.py - does not touch existing CSS -->
+<div id="cp-extra-links" style="margin-top:12px;padding-top:10px;border-top:1px solid #e5e7eb;font-size:13px;line-height:1.8;">
+  <a id="cp-image-link" href="image.html" target="_blank" style="color:#2563eb;text-decoration:none;cursor:pointer;display:inline-block;">
+    Send Image to Phone
+  </a>
+  <br>
+  <a id="cp-sidepanel-link" href="#" style="color:#2563eb;text-decoration:none;cursor:pointer;display:inline-block;">
+    Dock as Side Panel (stays open across tabs)
+  </a>
+</div>
+<script>
+  // Open the side panel when the link is clicked.
+  document.getElementById('cp-sidepanel-link').addEventListener('click', function(e) {
+    e.preventDefault();
+    if (chrome.sidePanel && chrome.sidePanel.open) {
+      chrome.sidePanel.open().catch(function(err) { alert('Side panel open failed: ' + err); });
+    } else {
+      alert('Side panel not available in this Chrome version. Use Chrome 114+.');
+    }
+  });
+</script>
+
 </body>
 </html>

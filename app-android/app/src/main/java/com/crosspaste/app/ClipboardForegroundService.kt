@@ -33,6 +33,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import java.io.ByteArrayOutputStream
+import androidx.core.content.FileProvider
+import java.io.File
 
 /**
  * Foreground service: holds the WebSocket to the relay open while the app is
@@ -578,8 +580,30 @@ class ClipboardForegroundService : Service() {
      * phone -> laptop, so in practice this stub just defends the receive path.
      */
     private fun writeImageToClipboard(pngBytes: ByteArray, mime: String) {
-        Log.w(TAG, "Image receive on phone not yet implemented (Phase 2) - ${pngBytes.size} bytes dropped")
-        updateNotification("Received image (phone receive = Phase 2) - dropped")
+        try {
+            // 1. Write PNG bytes to a cache file
+            val dir = File(cacheDir, "images").apply { mkdirs() }
+            val file = File(dir, "clip_${System.currentTimeMillis()}.png")
+            file.writeBytes(pngBytes)
+
+            // 2. Get a FileProvider URI for the file
+            val uri = FileProvider.getUriForFile(
+                this,
+                "${packageName}.fileprovider",
+                file
+            )
+
+            // 3. Get clipboard manager and set the image URI
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val cd = android.content.ClipData.newUri(contentResolver, "image", uri)
+            clipboard.setPrimaryClip(cd)
+
+            Log.i(TAG, "Image written to clipboard: ${pngBytes.size} bytes, uri=$uri")
+            updateNotification("Received image: ${pngBytes.size} bytes")
+        } catch (e: Exception) {
+            Log.e(TAG, "writeImageToClipboard failed", e)
+            updateNotification("Image receive failed: ${e.message}")
+        }
     }
 
     // ---- Outgoing clipboard (phone -> laptop) -----------------------------

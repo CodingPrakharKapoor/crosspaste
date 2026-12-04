@@ -1,4 +1,4 @@
-﻿// CrossPaste background service worker (MV3) - Phase 2B.3
+// CrossPaste background service worker (MV3) - Phase 2B.3
 //
 // Pairing + end-to-end encryption on top of the Phase 2B.2 reconnect logic.
 //
@@ -158,6 +158,41 @@ async function decryptClip(nonceB64, ciphertextB64) {
     } catch (e) {
         console.error('CrossPaste: decrypt failed (bad tag or key)', e);
         return null;
+    }
+}
+
+// NEW: decrypt image bytes (no UTF-8 decode). Returns Uint8Array or null.
+async function decryptClipBytes(nonceB64, ciphertextB64) {
+    try {
+        const pt = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: base64ToBytes(nonceB64) },
+            activeKey,
+            base64ToBytes(ciphertextB64)
+        );
+        return new Uint8Array(pt);
+    } catch (e) {
+        console.error('CrossPaste: image decrypt failed', e);
+        return null;
+    }
+}
+
+// NEW: write image bytes to the system clipboard via the offscreen document.
+async function writeToSystemClipboardImage(pngBytes, w, h) {
+    try {
+        const ready = await ensureOffscreen();
+        if (!ready) return { ok: false, method: '', error: 'offscreen document not created' };
+        // Convert bytes -> data URL
+        let bin = '';
+        for (let i = 0; i < pngBytes.length; i++) bin += String.fromCharCode(pngBytes[i]);
+        const dataUrl = 'data:image/png;base64,' + btoa(bin);
+        const resp = await chrome.runtime.sendMessage({ type: 'write-clipboard-image', dataUrl });
+        if (resp && resp.ok) {
+            return { ok: true, method: resp.method || 'unknown', error: '' };
+        }
+        return { ok: false, method: '', error: (resp && resp.error) || 'write-clipboard-image: no response' };
+    } catch (e) {
+        console.error('CrossPaste: image clipboard write failed', e);
+        return { ok: false, method: '', error: String(e) };
     }
 }
 
@@ -400,7 +435,22 @@ async function handleRelayMessage(data) {
                 return;
             }
             try {
-                const plain = await decryptClip(msg.nonce, msg.ciphertext);
+                // NEW: image branch - decrypt bytes, write image to clipboard.
+        if (msg.kind === 'image') {
+            const imgBytes = await decryptClipBytes(msg.nonce, msg.ciphertext);
+            if (imgBytes == null) {
+                lastReceive = { ts: Date.now(), len: 0, ok: false, method: '', error: 'image decrypt failed' };
+                persistLastReceive();
+                return;
+            }
+            const wr = await writeToSystemClipboardImage(imgBytes, msg.w || 0, msg.h || 0);
+            lastReceive = { ts: Date.now(), len: imgBytes.length, ok: wr.ok, method: wr.method || '', error: wr.error || '' };
+            persistLastReceive();
+            console.log('CrossPaste: received image', imgBytes.length, 'bytes (ok=' + wr.ok + ')');
+            updateBadge();
+            return;
+        }
+        const plain = await decryptClip(msg.nonce, msg.ciphertext);
                 if (plain == null) {
                     lastReceive = { ts: Date.now(), len: 0, ok: false, method: '', error: 'decrypt failed (bad auth tag - key mismatch?)' };
                     persistLastReceive();
@@ -817,3 +867,61 @@ chrome.runtime.onStartup.addListener(() => {
   });
 });
 
+
+// =================================================================
+// NEW (image send + side panel + onStartup) - appended by patch script
+// =================================================================
+
+// Side panel: clicking the extension icon opens the side panel instead of
+// the popup. The side_panel.html iframes popup.html so the CSS is unchanged.
+if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })
+        .catch((e) => console.warn('CrossPaste: sidePanel.setPanelBehavior failed', e));
+}
+
+// onStartup: reconnect the WebSocket when Chrome launches (pairs with the
+// Windows startup shortcut that auto-launches Chrome at login).
+chrome.runtime.onStartup.addListener(() => {
+    console.log('CrossPaste: onStartup fired, reconnecting...');
+    if (typeof connect === 'function') {
+        try { connect(); } catch (e) { console.warn('onStartup connect failed', e); }
+    }
+});
+
+// send-image handler: called by image.js when the user uploads an image.
+// We wrap the encrypted bytes as a clip-encrypted envelope and send it
+// over the WebSocket, same as the text path but with kind:'image'.
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type !== 'send-image') return; // let other listeners handle it
+
+    (async () => {
+        try {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                sendResponse({ ok: false, error: 'WebSocket not connected. Click Save & Connect first.' });
+                return;
+            }
+            if (!paired || !activeKey) {
+                sendResponse({ ok: false, error: 'Not paired. Pair your phone first.' });
+                return;
+            }
+
+            const envelope = {
+                type: 'clip-encrypted',
+                code: pairCode,
+                kind: 'image',
+                mime: msg.mime || 'image/png',
+                w: msg.w || 0,
+                h: msg.h || 0,
+                nonce: msg.nonceB64,
+                ciphertext: msg.ciphertextB64,
+                ts: Date.now()
+            };
+            ws.send(JSON.stringify(envelope));
+            console.log('CrossPaste: sent image envelope', msg.w + 'x' + msg.h, 'ciphertext=' + msg.ciphertextB64.length + 'b64chars');
+            sendResponse({ ok: true });
+        } catch (e) {
+            sendResponse({ ok: false, error: String(e) });
+        }
+    })();
+    return true; // async response
+});
