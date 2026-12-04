@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
         val startBtn = findViewById<Button>(R.id.startBtn)
         val stopBtn = findViewById<Button>(R.id.stopBtn)
         val sendClipBtn = findViewById<Button>(R.id.sendClipBtn)
+        val sendClipImageBtn = findViewById<Button>(R.id.sendClipImageBtn)
         val diagBtn = findViewById<Button>(R.id.diagBtn)
         val copyDiagBtn = findViewById<Button>(R.id.copyDiagBtn)
         val tokenText = findViewById<TextView>(R.id.tokenText)
@@ -142,6 +143,36 @@ class MainActivity : AppCompatActivity() {
                 // immediately, so 900ms is a safe margin.
                 Handler(Looper.getMainLooper()).postDelayed({ showDiagnostic() }, 900)
             }
+        }
+
+        // In-app "Send clipboard image" button. Reads the clipboard image URI
+        // (the app is foreground, so the read works on all ROMs) and sends it
+        // to the service via ACTION_SEND_CLIPBOARD_IMAGE.
+        sendClipImageBtn.setOnClickListener {
+            var imageUri: android.net.Uri? = null
+            var hasClip = false
+            try {
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                if (cm != null && cm.hasPrimaryClip()) {
+                    val clip = cm.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        imageUri = clip.getItemAt(0)?.uri
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(ClipboardForegroundService.TAG, "MainActivity: image clipboard read failed", e)
+            }
+            if (imageUri == null) {
+                Toast.makeText(this, "No image on clipboard. Copy an image first (screenshot or long-press an image).", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            val intent = Intent(this, ClipboardForegroundService::class.java).apply {
+                action = ClipboardForegroundService.ACTION_SEND_CLIPBOARD_IMAGE
+                putExtra(ClipboardForegroundService.EXTRA_CLIP_URI, imageUri.toString())
+            }
+            startService(intent)
+            Toast.makeText(this, "Sending image to laptop...", Toast.LENGTH_SHORT).show()
+            Handler(Looper.getMainLooper()).postDelayed({ showDiagnostic() }, 1200)
         }
 
         // Diagnostic: prints the real clipboard state + the AppOps read-clipboard

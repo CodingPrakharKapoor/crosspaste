@@ -96,6 +96,12 @@
             android:layout_height="wrap_content"
             android:text="Send clipboard now"
             android:layout_marginBottom="4dp" />
+        <Button
+            android:id="@+id/sendClipImageBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Send clipboard image"
+            android:layout_marginBottom="4dp" />
 
         <TextView
             android:layout_width="match_parent"

@@ -1,77 +1,120 @@
 # CrossPaste
-Copy on Windows laptop → paste on Android phone, in any app, from anywhere. Bidirectional, end-to-end encrypted, auto-starts on boot.
+Copy on Windows laptop -> paste on Android phone, in any app, from anywhere. Bidirectional, end-to-end encrypted, auto-starts on boot. Text + image sync.
 
 ## Repository structure
-Starting Phase 2B, the live code lives at the **root level** (not in phase-named folders). Earlier phases are kept frozen for history.
-
 ```
 crosspaste/
-├── README.md                ← you are here
-├── .gitignore
-├── app-android/             ← live Android app
-├── chrome-extension/        ← live Chrome extension
-├── relay/                   ← live Node.js relay (Render)
-├── scripts/                 ← Windows startup install/uninstall
+├── README.md
+├── app-android/             # Android app (Kotlin)
+├── chrome-extension/        # Chrome extension (MV3)
+├── relay/                   # Node.js relay (Render)
+├── scripts/                 # Windows startup install/uninstall
 ├── docs/
-│   ├── phase-notes.md
 │   ├── firebase-setup.md
 │   ├── cloud-deploy.md
-│   ├── step2-apply.md
-│   ├── autostart-apply.md
 │   ├── phone-laptop-fix.md
-│   └── chrome-web-store-publishing.md
-├── phase1/                  ← frozen snapshot (Phase 1 POC)
-└── phase2a/                 ← frozen snapshot (Phase 2A native APK)
+│   ├── chrome-web-store-publishing.md
+│   ├── web-store-render-answer.md
+│   └── image-sync-fix.md
+└── phase1/                  # frozen snapshot (Phase 1 POC)
 ```
 
-## Current status — Phase 2B Step 5 (auto-start + resilience)
+## Current status - v0.8.0
 
-| Feature | Status | Phase |
-|---|---|---|
-| Foreground service keeps WebSocket alive in background | ✅ | Phase 2A |
-| FCM push delivery (works on mobile data) | ✅ | Phase 2B Step 1 |
-| Cloud relay on Render (works from anywhere) | ✅ | Phase 2B Step 1.5 |
-| Reconnect storm fix + exponential backoff | ✅ | Phase 2B Step 2 |
-| chrome.alarms keepalive (extension stays connected across Chrome restarts) | ✅ | Phase 2B Step 2 |
-| Free-text box in popup (send anything, not just selections) | ✅ | Phase 2B Step 2 |
-| Stop / Start connection button | ✅ | Phase 2B Step 2 |
-| QR code for relay URL | ✅ | Phase 2B Step 2 |
-| Per-IP rate limiting on relay + activeConnections in /health | ✅ | Phase 2B Step 2 |
-| End-to-end encryption (AES-GCM 256-bit via device pairing) | ✅ | Phase 2B Step 3 |
-| Image clipboard sync (laptop → phone, phone → laptop) | ✅ | Phase 2B Step 3.5 |
-| FileProvider for inbound image clipboard on Android | ✅ | Phase 2B Step 3.5 |
-| Auto-start on phone boot (BootReceiver) | ✅ | Phase 2B Step 5 |
-| Auto-start on Windows boot (Chrome startup shortcut + onStartup) | ✅ | Phase 2B Step 5 |
-| WorkManager heartbeat (restarts foreground service if OS kills it) | ✅ | Phase 2B Step 5 |
-| Multi-user + pairing codes | ❌ | Not needed (single-user design) |
-
-### What "auto-start + resilience" means in practice
-
-- **Laptop:** the Windows startup shortcut launches Chrome at login; the extension's `chrome.runtime.onStartup` listener reconnects the WebSocket immediately. Set the relay URL + pair once → it reconnects on every boot.
-- **Phone:** `BootReceiver` starts the foreground service on `BOOT_COMPLETED`; `HeartbeatWorker` (WorkManager, 15-min periodic) restarts the service if the OS killed it. On stock Android this is fully automatic. On aggressive OEMs (OPPO/ColorOS, Xiaomi/MIUI, Huawei/EMUI) you must also exempt the app from battery optimization — see `docs/phone-laptop-fix.md`.
+| Feature | Status |
+|---|---|
+| Foreground service keeps WebSocket alive | Done |
+| FCM push delivery (works on mobile data) | Done |
+| Cloud relay on Render | Done |
+| Reconnect storm fix + exponential backoff | Done |
+| chrome.alarms keepalive | Done |
+| Free-text box + QR code + Stop/Start button | Done |
+| End-to-end encryption (AES-GCM 256-bit) | Done |
+| Image clipboard sync (laptop -> phone) | Done |
+| Image clipboard sync (phone -> laptop) | Done |
+| Send clipboard image button (extension popup) | Done v0.8.0 |
+| Send clipboard image button (Android app) | Done v0.8.0 |
+| Notification with two buttons (Send text + Send image) | Done v0.8.0 |
+| Side panel (stays open across tabs) | Done v0.8.0 |
+| Responsive popup (works in side panel + popup) | Done v0.8.0 |
+| Auto-start on phone boot (BootReceiver) | Done |
+| Auto-start on Windows boot (Chrome startup shortcut) | Done |
+| WorkManager heartbeat (restarts killed service) | Done |
+| FileProvider for inbound images | Done |
+| Upload image file to phone (image.html) | Done |
 
 ## Architecture
 
 ```
-┌──────────────┐      WSS (AES-GCM encrypted)      ┌──────────────┐
-│  Chrome      │◄──────────────────────────────────►│  Android     │
-│  extension   │           │  Render relay  │        │  app         │
-│  (MV3 SW)    │           │  (Node + ws)   │        │  (FG service)│
-└──────────────┘           └────────────────┘        └──────────────┘
-      │                                                      │
-      │ chrome.storage.local                                │ SharedPreferences
-      │   relayUrl, room, sharedKey                         │   room, sharedKey, fcmToken
-      │                                                      │
-      ▼                                                      ▼
-  onStartup reconnect                              BootReceiver → startForegroundService
++-------------+     WSS (AES-GCM encrypted)      +-------------+
+|  Chrome     |<--------------------------------->|  Android    |
+|  extension  |          |  Render relay  |        |  app        |
+|  (MV3 SW)   |          |  (Node + ws)   |        |  (FG service)|
++-------------+          +----------------+        +-------------+
+      |                                                    |
+      | chrome.storage.local                               | SharedPreferences
+      |   relayUrl, room, sharedKey                        |   room, sharedKey, fcmToken
+      |                                                    |
+      v                                                    v
+  onStartup reconnect                              BootReceiver -> startForegroundService
   + chrome.alarms keepalive                        + HeartbeatWorker (15-min periodic)
+  + Side panel (iframes popup.html)                + Notification: 2 buttons (text + image)
 ```
 
 ## Quick start
 
-1. **Relay** — deploy `relay/` to Render (see `docs/cloud-deploy.md`).
-2. **Extension** — load `chrome-extension/` unpacked in `chrome://extensions`, enter the relay URL.
-3. **Android** — build the APK (`cd app-android && .\build-apk.ps1`), install, pair with the 6-char code.
-4. **Auto-start** — run `scripts/install-windows-startup.ps1` on the laptop; pair the phone once so `BootReceiver` has a key to act on.
+1. **Relay**: deploy `relay/` to Render (see `docs/cloud-deploy.md`).
+2. **Extension**: load `chrome-extension/` unpacked in `chrome://extensions`. Enter the relay URL. Pair.
+3. **Android**: build the APK, install, pair with the 6-char code.
+4. **Auto-start**: run `scripts/install-windows-startup.ps1` on the laptop.
 
-See `docs/autostart-apply.md` for the full walkthrough.
+## Sending images
+
+### From the extension (laptop -> phone)
+
+Two ways:
+- **"Send clipboard image" button** in the popup: reads whatever image is on your clipboard (screenshot, copied image) and sends it.
+- **"Upload image file to phone" link** at the bottom of the popup: opens `image.html` where you can drag-drop or pick a file.
+
+### From the phone (phone -> laptop)
+
+Two ways:
+- **"Send clipboard image" button** in the app: reads the clipboard image URI and sends it.
+- **Notification "Send image" button**: the persistent notification now has two buttons - "Send text" and "Send image". Tap "Send image" to send the clipboard image.
+
+## Build commands
+
+### Build the APK
+```powershell
+cd C:\Users\prakh\crosspaste\app-android
+.\build-apk.ps1
+```
+
+### Install on the phone
+```powershell
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+### Reload the extension
+1. `chrome://extensions`
+2. Click the reload arrow on CrossPaste
+
+## Chrome Web Store
+
+See `docs/chrome-web-store-publishing.md` for the full publishing guide ($5 one-time fee).
+
+The Render relay works for all Web Store users - each pair joins a different room (6-char code), and the relay cannot decrypt anything (E2E encrypted). Free tier handles ~100 concurrent connections. See `docs/web-store-render-answer.md` for scaling details.
+
+## Apply patches (Python scripts)
+
+All patches are Python scripts (not PowerShell) to avoid encoding issues.
+
+```powershell
+# From the project root:
+python chrome-extension\patch_background.py        # image decrypt + send handler
+python chrome-extension\patch_popup.py              # side panel + image links
+python patch_android.py                             # writeImageToClipboard fix
+python patch_android_v2.py                          # (if v1 failed - uses any signature)
+python app-android\patch_android_service.py         # notification image button + send method
+python app-android\patch_android_mainactivity.py    # in-app image button + layout
+```

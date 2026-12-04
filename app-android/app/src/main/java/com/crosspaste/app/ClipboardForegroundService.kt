@@ -228,6 +228,16 @@ class ClipboardForegroundService : Service() {
                 }
                 return START_STICKY
             }
+            ACTION_SEND_CLIPBOARD_IMAGE -> {
+                val uriStr = intent.getStringExtra(EXTRA_CLIP_URI)
+                if (uriStr.isNullOrEmpty()) {
+                    diagLastSend = "No image URI handed to service"
+                    updateNotification("No image to send")
+                } else {
+                    sendClipboardImageNow(uriStr)
+                }
+                return START_STICKY
+            }
         }
         return START_NOT_STICKY
     }
@@ -912,6 +922,75 @@ class ClipboardForegroundService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
+    /**
+     * Send a clipboard image to the laptop right now. The image URI was read
+     * by ClipboardReaderActivity (image mode) or MainActivity and passed here.
+     * Decodes, downscales, PNG-encodes, encrypts, and sends over the WebSocket.
+     */
+    private fun sendClipboardImageNow(uriString: String) {
+        if (!SecureStore.isPaired(this)) {
+            diagLastSend = "Not paired - can't send image"
+            updateNotification("Not paired - can't send")
+            return
+        }
+        val code = SecureStore.pairCode(this) ?: return
+        val key = activeKey ?: SecureStore.activeKey(this)
+        if (key == null) {
+            diagLastSend = "No key - pairing didn't finish"
+            updateNotification("No key - can't send")
+            return
+        }
+        val uri = Uri.parse(uriString)
+        val bmp: Bitmap? = try {
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+        } catch (e: Exception) {
+            Log.e(TAG, "decode image failed", e); null
+        }
+        if (bmp == null) {
+            updateNotification("Couldn't decode image - skipped")
+            diagLastSend = "Image decode failed"
+            return
+        }
+        val scaled = downscaleBitmap(bmp, MAX_IMAGE_DIM)
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
+        val png = baos.toByteArray()
+        try {
+            if (png.size > MAX_IMAGE_BYTES) {
+                updateNotification("Image too large (${png.size / 1024} KB) - skipped")
+                diagLastSend = "Image too large (${png.size / 1024} KB)"
+                return
+            }
+            if (!wsOpen || webSocket == null) {
+                diagLastSend = "Offline - image queued (socket not open)"
+                updateNotification("Offline - image queued")
+                return
+            }
+            val enc = CryptoHelper.encryptBytes(key, png)
+            if (enc == null) {
+                updateNotification("Image encrypt failed - skipped")
+                diagLastSend = "Image encrypt failed"
+                return
+            }
+            sendJson(webSocket!!, mapOf(
+                "type" to "clip-encrypted",
+                "code" to code,
+                "kind" to "image",
+                "mime" to "image/png",
+                "w" to scaled.width,
+                "h" to scaled.height,
+                "nonce" to enc.first,
+                "ciphertext" to enc.second
+            ))
+            updateNotification("Sent image ${scaled.width}x${scaled.height} (${png.size / 1024} KB)")
+            diagLastSend = "Sent image ${scaled.width}x${scaled.height} (${png.size / 1024} KB)"
+            Log.i(TAG, "Sent image ${scaled.width}x${scaled.height} (${png.size} bytes)")
+        } finally {
+            if (bmp !== scaled) bmp.recycle()
+            scaled.recycle()
+        }
+    }
+
     private fun buildNotification(text: String): Notification {
         // Launch ClipboardReaderActivity (NOT the service directly): on Android
         // 10+ only a focused app can read the clipboard. The activity is a real
@@ -927,12 +1006,24 @@ class ClipboardForegroundService : Service() {
             this, 1, sendIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
+        // Second action: "Send image" - launches ClipboardReaderActivity in image mode
+        val sendImageIntent = Intent(this, ClipboardReaderActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(ClipboardReaderActivity.EXTRA_READ_MODE, "image")
+        }
+        val sendImagePendingIntent = PendingIntent.getActivity(
+            this, 2, sendImageIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("CrossPaste")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
-            .addAction(R.drawable.ic_notification, "Send clipboard now", sendPendingIntent)
+            .addAction(R.drawable.ic_notification, "Send text", sendPendingIntent)
+            .addAction(R.drawable.ic_notification, "Send image", sendImagePendingIntent)
             .build()
     }
 
@@ -949,7 +1040,9 @@ class ClipboardForegroundService : Service() {
         const val ACTION_UNPAIR = "com.crosspaste.app.UNPAIR"
         const val ACTION_SEND_CLIPBOARD = "com.crosspaste.app.SEND_CLIPBOARD"
         const val ACTION_SEND_CLIPBOARD_TEXT = "com.crosspaste.app.SEND_CLIPBOARD_TEXT"
+        const val ACTION_SEND_CLIPBOARD_IMAGE = "com.crosspaste.app.SEND_CLIPBOARD_IMAGE"
         const val EXTRA_CLIP_TEXT = "clip_text"
+        const val EXTRA_CLIP_URI = "clip_uri"
         const val EXTRA_URL = "url"
         const val EXTRA_QR_STRING = "qr_string"
         const val EXTRA_CODE = "code"

@@ -2,8 +2,18 @@
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-body { font-family: system-ui, sans-serif; width: 380px; padding: 12px; font-size: 13px; }
+/* Responsive: works in the 380px popup AND the side panel iframe.
+   Uses max-width instead of fixed width so the panel fills its container. */
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 420px;
+  width: 100%;
+  padding: 12px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
 h2 { margin: 0 0 8px; font-size: 16px; }
 label { display: block; margin-bottom: 4px; color: #333; font-weight: 500; }
 input, textarea {
@@ -23,6 +33,7 @@ button {
   border: none;
   border-radius: 4px;
   font-size: 13px;
+  white-space: nowrap;
 }
 button:hover { background: #3700B3; }
 button.secondary { background: #555; }
@@ -31,8 +42,9 @@ button.danger { background: #c62828; }
 button.danger:hover { background: #b71c1c; }
 button.success { background: #2e7d32; }
 button.success:hover { background: #1b5e20; }
-.row { display: flex; gap: 6px; margin-bottom: 8px; }
-.row > * { flex: 1; }
+button:disabled { opacity: 0.5; cursor: default; }
+.row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+.row > * { flex: 1; min-width: 120px; }
 .status {
   margin-top: 4px;
   margin-bottom: 8px;
@@ -47,8 +59,10 @@ button.success:hover { background: #1b5e20; }
 .warn { color: #f57c00; }
 .hint { margin-top: 12px; font-size: 11px; color: #888; line-height: 1.5; }
 hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
-#qrImg { display: block; margin: 8px auto; max-width: 220px; max-height: 220px; }
+#qrImg { display: block; margin: 8px auto; max-width: 220px; max-height: 220px; width: 100%; height: auto; }
 #qrWrap { text-align: center; display: none; }
+.img-btn { background: #1565C0; }
+.img-btn:hover { background: #0D47A1; }
 </style>
 </head>
 <body>
@@ -61,7 +75,7 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
   <button id="toggleConn" class="danger">Stop connection</button>
 </div>
 
-<div class="status" id="status">Checking…</div>
+<div class="status" id="status">Checking...</div>
 
 <hr>
 
@@ -70,7 +84,7 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
   <button id="pairBtn" class="success">Pair device</button>
   <button id="unpairBtn" class="secondary">Unpair</button>
 </div>
-<div class="status" id="pairStatus">Checking pairing state…</div>
+<div class="status" id="pairStatus">Checking pairing state...</div>
 
 <label style="margin-top:10px">Last received from phone</label>
 <div class="status" id="recvStatus">Nothing received yet.</div>
@@ -79,10 +93,13 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
 
 <label>Send to phone</label>
 <div class="row">
-  <button id="sendClipboard">Send clipboard to phone</button>
+  <button id="sendClipboard">Send clipboard text</button>
+  <button id="sendClipboardImage" class="img-btn">Send clipboard image</button>
+</div>
+<div class="row">
   <button id="qrBtn" class="secondary">Show QR code</button>
 </div>
-<textarea id="freeText" placeholder="…or type/paste text here and click Send text (Ctrl+Enter also sends)."></textarea>
+<textarea id="freeText" placeholder="...or type/paste text here and click Send text (Ctrl+Enter also sends)."></textarea>
 <div class="row">
   <button id="sendText">Send text</button>
 </div>
@@ -93,18 +110,17 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
 </div>
 
 <div class="hint">
-  <b>Reliable for code:</b> copy anything with Ctrl+C (even from code editors like CodeChef/LeetCode), then click "Send clipboard to phone".<br>
-  Right-click selected text on a normal webpage → "Send selection to phone" (code editors may need the clipboard button instead).<br>
+  <b>Send clipboard text:</b> sends whatever text you copied with Ctrl+C.<br>
+  <b>Send clipboard image:</b> sends whatever image is on your clipboard (screenshot, copied image).<br>
   <b>Bidirectional:</b> anything you copy on your phone appears on this laptop's clipboard automatically.<br>
-  The "Stop connection" button fully disconnects the extension from the relay — useful when you don't want it talking to the relay.
+  Right-click selected text on a webpage to send just the selection.
 </div>
 
 <script src="popup.js"></script>
 
-<!-- Appended by patch_popup.py - does not touch existing CSS -->
 <div id="cp-extra-links" style="margin-top:12px;padding-top:10px;border-top:1px solid #e5e7eb;font-size:13px;line-height:1.8;">
   <a id="cp-image-link" href="image.html" target="_blank" style="color:#2563eb;text-decoration:none;cursor:pointer;display:inline-block;">
-    Send Image to Phone
+    Upload image file to phone
   </a>
   <br>
   <a id="cp-sidepanel-link" href="#" style="color:#2563eb;text-decoration:none;cursor:pointer;display:inline-block;">
@@ -112,7 +128,6 @@ hr { border: none; border-top: 1px solid #eee; margin: 12px 0; }
   </a>
 </div>
 <script>
-  // Open the side panel when the link is clicked.
   document.getElementById('cp-sidepanel-link').addEventListener('click', function(e) {
     e.preventDefault();
     if (chrome.sidePanel && chrome.sidePanel.open) {
